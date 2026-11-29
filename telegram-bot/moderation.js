@@ -115,9 +115,14 @@ export function createModerator({ api, state, bot, privateGroup, now = Date.now 
     if (!message || message.is_automatic_forward) return;
     const direct = message.chat.type === 'private';
     if (!direct && !groupTypes.has(message.chat.type)) return;
+    const reply = (text) => api('sendMessage', {
+      chat_id: message.chat.id,
+      text,
+      ...(message.is_topic_message && { message_thread_id: message.message_thread_id }),
+    });
     const parsed = !update.edited_message && !message.forward_origin &&
-      message.entities?.some(({ type, offset }) => type === 'bot_command' && offset === 0) &&
-      /^\/([\w]+)(?:@([\w]+))?(?:\s+([\s\S]*))?$/.exec(message.text ?? '');
+      (direct || message.entities?.some(({ type, offset }) => type === 'bot_command' && offset === 0)) &&
+      /^\/([\w]+)(?:@([\w]+))?(?:\s+([\s\S]*))?$/.exec(direct ? message.text?.trim() ?? '' : message.text ?? '');
     const addressed = parsed && (!parsed[2] || parsed[2].toLowerCase() === bot.username.toLowerCase());
     const command = addressed ? parsed[1].toLowerCase() : '';
     const args = addressed ? (parsed[3] ?? '').trim() : '';
@@ -125,11 +130,22 @@ export function createModerator({ api, state, bot, privateGroup, now = Date.now 
 
     let group = message.chat;
     if (direct) {
-      if (!privateGroup || !message.from || (!knownCommand && command !== 'start')) return;
-      group = await api('getChat', { chat_id: privateGroup });
-      if (!groupTypes.has(group.type)) return;
-      const administrators = await api('getChatAdministrators', { chat_id: group.id });
-      if (!administrators.some(({ status, user }) => status === 'creator' && user.id === message.from.id)) return;
+      if (!message.from || message.from.is_bot || !addressed) return;
+      if (!knownCommand && command !== 'start') return reply('Такой команды нет. Отправь /start для списка команд.');
+      if (!privateGroup) return reply('Управление группой в личке пока не настроено.');
+      let administrators;
+      try {
+        group = await api('getChat', { chat_id: privateGroup });
+        if (groupTypes.has(group.type)) {
+          administrators = await api('getChatAdministrators', { chat_id: group.id });
+        }
+      } catch (error) {
+        console.warn('Личное управление: не удалось проверить владельца группы (' + (error.code ?? 'API') + ')');
+      }
+      if (!administrators) return reply('Не удалось проверить доступ к группе. Попробуй еще раз чуть позже.');
+      if (!administrators.some(({ status, user }) => status === 'creator' && user.id === message.from.id)) {
+        return reply('Команды управления доступны только с аккаунта владельца группы.');
+      }
     }
     const chatId = group.id;
     if (message.migrate_to_chat_id) return state.migrate(chatId, message.migrate_to_chat_id);
@@ -137,11 +153,6 @@ export function createModerator({ api, state, bot, privateGroup, now = Date.now 
 
     const chat = state.get(chatId);
     const save = (patch) => state.save(chatId, { ...chat, ...patch });
-    const reply = (text) => api('sendMessage', {
-      chat_id: message.chat.id,
-      text,
-      ...(message.is_topic_message && { message_thread_id: message.message_thread_id }),
-    });
     const deleteMessage = (id) => api('deleteMessage', { chat_id: chatId, message_id: id });
 
     let admin;

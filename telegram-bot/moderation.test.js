@@ -64,7 +64,9 @@ test('channel lock survives restart, applies only to regular members, and can be
 test('private setup is owner-only, replies privately, and changes only the configured group', async (t) => {
   const { send, restart, calls } = await setup(t, '@example_group');
   const direct = (text, id = 1) => ({ ...command(text), chat: { id, type: 'private' } });
-  assert.deepEqual(await send(direct('/lock forwardchannel', 3), 3), ['getChat', 'getChatAdministrators']);
+  assert.deepEqual(await send(direct('/lock forwardchannel', 3), 3), ['getChat', 'getChatAdministrators', 'sendMessage']);
+  assert.equal(calls.at(-1).chat_id, 3);
+  assert.equal(calls.at(-1).text, 'Команды управления доступны только с аккаунта владельца группы.');
   assert.deepEqual(await send(command('/lock forwardchannel'), 1), []);
   assert.deepEqual(await send(channelForward), []);
   await send(direct('/start'), 1);
@@ -74,9 +76,11 @@ test('private setup is owner-only, replies privately, and changes only the confi
   assert.equal(calls.at(-1).chat_id, 1);
   assert.equal(calls.at(-1).text, 'Фильтр forwardchannel включен.');
   await restart();
-  await send(direct('/locks'), 1);
+  await send({ chat: { id: 1, type: 'private' }, text: ' /locks ' }, 1);
   assert.equal(calls.at(-1).text, 'Включено: forwardchannel');
   assert.equal(calls.at(-1).chat_id, 1);
+  await send({ chat: { id: 1, type: 'private' }, text: '/typo' }, 1);
+  assert.match(calls.at(-1).text, /Отправь \/start/);
   await send(channelForward);
   assert.equal(calls.at(-1).method, 'deleteMessage');
   assert.equal(calls.at(-1).chat_id, group.id);
