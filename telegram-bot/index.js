@@ -41,7 +41,14 @@ async function main() {
   const webhook = await api('getWebhookInfo');
   if (webhook.url) throw new Error('У этого бота уже настроен webhook. Для polling нужен свободный токен.');
   await api('setMyCommands', { commands, scope: { type: 'all_group_chats' } });
-  const handle = createModerator({ api, state, bot });
+  const privateGroup = process.env.TELEGRAM_PRIVATE_GROUP?.trim();
+  if (privateGroup) {
+    await api('setMyCommands', {
+      commands: [{ command: 'start', description: 'Управлять группой в личке' }],
+      scope: { type: 'all_private_chats' },
+    });
+  }
+  const handle = createModerator({ api, state, bot, privateGroup });
   const shutdown = new AbortController();
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => shutdown.abort());

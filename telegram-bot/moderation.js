@@ -31,8 +31,9 @@ const liftPermissions = [
   'can_invite_users', 'can_pin_messages', 'can_manage_topics',
 ];
 const floodWindow = 10_000;
+const groupTypes = new Set(['group', 'supergroup']);
 
-export function createModerator({ api, state, bot, now = Date.now }) {
+export function createModerator({ api, state, bot, privateGroup, now = Date.now }) {
   const flood = new Map();
   let lastSweep = 0;
 
@@ -57,14 +58,16 @@ export function createModerator({ api, state, bot, now = Date.now }) {
     return false;
   }
 
-  async function moderateUser(command, args, updateId, message, chat, save, reply) {
+  async function moderateUser(command, args, updateId, message, group, chat, save, reply) {
     const referenced = message.reply_to_message;
-    const targetId = unlockById.has(command) && /^[1-9]\d{0,15}$/.test(args)
+    const privateCommand = message.chat.type === 'private';
+    const targetId = (privateCommand || unlockById.has(command)) && /^[1-9]\d{0,15}$/.test(args)
       ? Number(args)
-      : referenced?.sender_chat ? undefined : referenced?.from?.id;
-    const chatId = message.chat.id;
+      : privateCommand || referenced?.sender_chat ? undefined : referenced?.from?.id;
+    const chatId = group.id;
+    const chatType = group.type;
     if (!Number.isSafeInteger(targetId)) {
-      return reply(unlockById.has(command)
+      return reply(privateCommand ? 'Укажи числовой ID участника после команды.' : unlockById.has(command)
         ? 'Ответь на сообщение участника или укажи его числовой ID.'
         : 'Ответь командой на сообщение участника.');
     }
@@ -89,14 +92,14 @@ export function createModerator({ api, state, bot, now = Date.now }) {
         return reply('Предупреждений у участника: ' + next + '.');
       }
       case 'ban':
-        await api('banChatMember', { ...target, revoke_messages: message.chat.type === 'supergroup' });
+        await api('banChatMember', { ...target, revoke_messages: chatType === 'supergroup' });
         return reply('Участник забанен.');
       case 'unban':
         await api('unbanChatMember', { ...target, only_if_banned: true });
         return reply('Запрет на вступление снят.');
       case 'mute':
       case 'unmute': {
-        if (message.chat.type !== 'supergroup') return reply('Мут доступен в супергруппе.');
+        if (chatType !== 'supergroup') return reply('Мут доступен в супергруппе.');
         const lifting = command === 'unmute';
         const permissions = Object.fromEntries(
           (lifting ? liftPermissions : sendPermissions).map((key) => [key, lifting]),
@@ -109,16 +112,33 @@ export function createModerator({ api, state, bot, now = Date.now }) {
 
   return async function handle(update) {
     const message = update.message ?? update.edited_message;
-    if (!message || !['group', 'supergroup'].includes(message.chat.type)) return;
-    const chatId = message.chat.id;
+    if (!message || message.is_automatic_forward) return;
+    const direct = message.chat.type === 'private';
+    if (!direct && !groupTypes.has(message.chat.type)) return;
+    const parsed = !update.edited_message && !message.forward_origin &&
+      message.entities?.some(({ type, offset }) => type === 'bot_command' && offset === 0) &&
+      /^\/([\w]+)(?:@([\w]+))?(?:\s+([\s\S]*))?$/.exec(message.text ?? '');
+    const addressed = parsed && (!parsed[2] || parsed[2].toLowerCase() === bot.username.toLowerCase());
+    const command = addressed ? parsed[1].toLowerCase() : '';
+    const args = addressed ? (parsed[3] ?? '').trim() : '';
+    const knownCommand = commands.some((entry) => entry.command === command);
+
+    let group = message.chat;
+    if (direct) {
+      if (!privateGroup || !message.from || (!knownCommand && command !== 'start')) return;
+      group = await api('getChat', { chat_id: privateGroup });
+      if (!groupTypes.has(group.type)) return;
+      const administrators = await api('getChatAdministrators', { chat_id: group.id });
+      if (!administrators.some(({ status, user }) => status === 'creator' && user.id === message.from.id)) return;
+    }
+    const chatId = group.id;
     if (message.migrate_to_chat_id) return state.migrate(chatId, message.migrate_to_chat_id);
     if (message.migrate_from_chat_id) return state.migrate(message.migrate_from_chat_id, chatId);
-    if (message.is_automatic_forward) return;
 
     const chat = state.get(chatId);
     const save = (patch) => state.save(chatId, { ...chat, ...patch });
     const reply = (text) => api('sendMessage', {
-      chat_id: chatId,
+      chat_id: message.chat.id,
       text,
       ...(message.is_topic_message && { message_thread_id: message.message_thread_id }),
     });
@@ -139,31 +159,36 @@ export function createModerator({ api, state, bot, now = Date.now }) {
     if (locked && !(await senderIsAdmin())) return deleteMessage(message.message_id);
     if (update.edited_message) return;
 
-    if (message.new_chat_members?.some((member) => !member.is_bot) &&
+    if (!direct && message.new_chat_members?.some((member) => !member.is_bot) &&
         chat.welcomeEnabled && chat.welcome) {
       return reply(chat.welcome);
     }
 
-    if (chat.floodLimit && !message.sender_chat && message.from && !message.from.is_bot &&
+    if (!direct && chat.floodLimit && !message.sender_chat && message.from && !message.from.is_bot &&
         message.date * 1000 > now() - floodWindow &&
         isFlooding(chatId, message.from.id, chat.floodLimit) && !(await senderIsAdmin())) {
       return deleteMessage(message.message_id);
     }
 
-    if (forwarded || !message.entities?.some(({ type, offset }) => type === 'bot_command' && offset === 0)) return;
-    const match = /^\/([\w]+)(?:@([\w]+))?(?:\s+([\s\S]*))?$/.exec(message.text ?? '');
-    if (!match || (match[2] && match[2].toLowerCase() !== bot.username.toLowerCase())) return;
-    const command = match[1].toLowerCase();
-    const args = (match[3] ?? '').trim();
-    if (!commands.some((entry) => entry.command === command)) return;
-    if (!publicCommands.has(command) && !(await senderIsAdmin())) return;
+    const privateOnly = privateGroup && (String(chatId) === privateGroup ||
+      `@${group.username?.toLowerCase()}` === privateGroup.toLowerCase());
+    if (!direct && !knownCommand) return;
+    if (!direct && !publicCommands.has(command) && (privateOnly || !(await senderIsAdmin()))) return;
     if (targetCommands.has(command)) {
-      return moderateUser(command, args, update.update_id, message, chat, save, reply);
+      return moderateUser(command, args, update.update_id, message, group, chat, save, reply);
     }
 
     switch (command) {
-      case 'help':
-        return reply(commands.map((entry) => '/' + entry.command + ' — ' + entry.description).join('\n'));
+      case 'start':
+      case 'help': {
+        const available = commands.filter(({ command }) => direct || !privateOnly || publicCommands.has(command));
+        const entries = available.map(({ command, description }) => {
+          if (direct && targetCommands.has(command)) return `/${command} ID — ${description.split(' по ответу')[0]}`;
+          if (direct && command === 'del') return '/del ссылка — Удалить сообщение по ссылке';
+          return `/${command} — ${description}`;
+        });
+        return reply((direct ? `Управление группой «${group.title}» в личке.\n\n` : '') + entries.join('\n'));
+      }
       case 'rules':
         return reply(chat.rules ?? 'Правила пока не заданы.');
       case 'setrules':
@@ -194,9 +219,19 @@ export function createModerator({ api, state, bot, now = Date.now }) {
         }
         await save({ floodLimit: args === 'off' ? 0 : Number(args) });
         return reply(args === 'off' ? 'Антифлуд выключен.' : 'Лимит: ' + args + ' сообщений за 10 секунд.');
-      case 'del':
+      case 'del': {
+        if (direct) {
+          const link = /^https:\/\/t\.me\/(?:c\/(\d+)|([a-zA-Z0-9_]+))\/(?:\d+\/)?([1-9]\d*)(?:\?single)?$/i.exec(args);
+          const sameGroup = link && (link[1] ? `-100${link[1]}` === String(chatId) :
+            link[2].toLowerCase() === group.username?.toLowerCase());
+          const messageId = Number(link?.[3]);
+          if (!sameGroup || !Number.isSafeInteger(messageId)) return reply('Укажи ссылку на сообщение из этой группы.');
+          await deleteMessage(messageId);
+          return reply('Сообщение удалено.');
+        }
         if (!message.reply_to_message) return reply('Ответь командой на сообщение, которое нужно удалить.');
         return deleteMessage(message.reply_to_message.message_id);
+      }
     }
   };
 }

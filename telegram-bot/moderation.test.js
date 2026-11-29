@@ -6,12 +6,12 @@ import test from 'node:test';
 import { createModerator } from './moderation.js';
 import { openState } from './state.js';
 
-const group = { id: -100123, type: 'supergroup' };
+const group = { id: -100123, type: 'supergroup', username: 'example_group', title: 'Example Group' };
 const bot = { id: 99, username: 'rogatik_bot' };
 const channelForward = { forward_origin: { type: 'channel' } };
 const command = (text) => ({ text, entities: [{ offset: 0, type: 'bot_command' }] });
 
-async function setup(t) {
+async function setup(t, privateGroup) {
   const directory = await mkdtemp(join(tmpdir(), 'rogatik-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'moderation.json');
@@ -21,11 +21,15 @@ async function setup(t) {
     if (method === 'getChatMember') {
       return { status: args.user_id === 1 ? 'administrator' : 'member' };
     }
+    if (method === 'getChat') return group;
+    if (method === 'getChatAdministrators') {
+      return [{ status: 'creator', user: { id: 1 } }, { status: 'administrator', user: { id: 3 } }];
+    }
   };
   const at = Date.now();
   let handle;
   const restart = async () => {
-    handle = createModerator({ api, bot, state: await openState(file), now: () => at });
+    handle = createModerator({ api, bot, privateGroup, state: await openState(file), now: () => at });
   };
   await restart();
   let nextId = 0;
@@ -55,6 +59,35 @@ test('channel lock survives restart, applies only to regular members, and can be
   assert.deepEqual(await send({ ...channelForward, is_automatic_forward: true }), []);
   await send(command('/unlock forwardchannel'), 1);
   assert.deepEqual(await send(channelForward), []);
+});
+
+test('private setup is owner-only, replies privately, and changes only the configured group', async (t) => {
+  const { send, restart, calls } = await setup(t, '@example_group');
+  const direct = (text, id = 1) => ({ ...command(text), chat: { id, type: 'private' } });
+  assert.deepEqual(await send(direct('/lock forwardchannel', 3), 3), ['getChat', 'getChatAdministrators']);
+  assert.deepEqual(await send(command('/lock forwardchannel'), 1), []);
+  assert.deepEqual(await send(channelForward), []);
+  await send(direct('/start'), 1);
+  assert.match(calls.at(-1).text, /Управление группой «Example Group»/);
+  assert.equal(calls.at(-1).chat_id, 1);
+  await send(direct('/lock forwardchannel'), 1);
+  assert.equal(calls.at(-1).chat_id, 1);
+  assert.equal(calls.at(-1).text, 'Фильтр forwardchannel включен.');
+  await restart();
+  await send(direct('/locks'), 1);
+  assert.equal(calls.at(-1).text, 'Включено: forwardchannel');
+  assert.equal(calls.at(-1).chat_id, 1);
+  await send(channelForward);
+  assert.equal(calls.at(-1).method, 'deleteMessage');
+  assert.equal(calls.at(-1).chat_id, group.id);
+  assert.deepEqual(await send({ ...channelForward, chat: { id: -100321, type: 'supergroup' } }), []);
+  await send(direct('/warn 2'), 1);
+  assert.equal(calls.at(-1).text, 'Предупреждений у участника: 1.');
+  await send(direct('/del https://t.me/other_group/17'), 1);
+  assert.ok(!calls.some(({ method }) => method === 'deleteMessage'));
+  await send(direct('/del https://t.me/c/123/9/17'), 1);
+  assert.deepEqual(calls.at(-2), { method: 'deleteMessage', chat_id: group.id, message_id: 17 });
+  assert.equal(calls.at(-1).chat_id, 1);
 });
 
 test('moderation and settings are scoped to the group and the intended bot', async (t) => {
