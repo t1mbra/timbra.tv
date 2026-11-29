@@ -6,13 +6,30 @@ export function containsProfanity(text) {
   return (text?.toLowerCase().match(/[\p{L}]+/gu) ?? []).some((word) => profanity.test(word));
 }
 
-export function telegramHandles(message) {
+export function normalizePhrase(text) {
+  return text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+export function matchesBlocklist(text, list) {
+  if (!list?.length || !text) return false;
+  const normalized = ' ' + normalizePhrase(text) + ' ';
+  return list.some((phrase) => normalized.includes(' ' + phrase + ' '));
+}
+
+function linkUrls(message) {
   const text = message.text ?? message.caption ?? '';
   const entities = message.entities ?? message.caption_entities ?? [];
+  return entities.flatMap(({ type, offset, length, url }) => type === 'text_link' ? [url] :
+    type === 'url' ? [text.slice(offset, offset + length)] : []).filter(Boolean);
+}
+
+export function hasInviteLink(message) {
+  return linkUrls(message).some((raw) => /^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:\+|joinchat\/)[\w-]+(?:[/?#]|$)/i.test(raw) || /^tg:\/\/join\?invite=[\w-]+(?:&|$)/i.test(raw));
+}
+
+export function telegramHandles(message) {
   const names = new Set();
-  for (const { type, offset, length, url: hidden } of entities) {
-    const raw = type === 'text_link' ? hidden : type === 'url' ? text.slice(offset, offset + length) : '';
-    if (!raw) continue;
+  for (const raw of linkUrls(message)) {
     const url = URL.parse(raw.startsWith('http://') || raw.startsWith('https://') ? raw : 'https://' + raw);
     if (!url || !['t.me', 'telegram.me'].includes(url.hostname.toLowerCase())) continue;
     const name = telegramNames.exec(url.pathname)?.[1].toLowerCase();

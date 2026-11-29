@@ -19,7 +19,7 @@ async function setup(t, privateGroup, privateOwnerId) {
   const calls = [];
   let failure;
   const api = async (method, args) => {
-    calls.push({ method, ...args });
+    calls.push(args instanceof FormData ? { method, form: args } : { method, ...args });
     if (method === failure) throw Object.assign(new Error('Telegram API 403'), { code: 403 });
     if (method === 'getChatMember') {
       return { status: args.user_id === 1 ? 'administrator' : 'member' };
@@ -55,8 +55,10 @@ async function setup(t, privateGroup, privateOwnerId) {
       id: String(nextId), from: { id }, data: 'panel:' + action, message: { message_id: 5, chat: { id, type: 'private' } },
     } });
   };
-  return { send, callback, restart, calls, reject: (method) => { failure = method; } };
+  return { send, callback, restart, calls, readState: async () => (await openState(file)).get(group.id), reject: (method) => { failure = method; } };
 }
+
+const clicked = (calls, text) => calls.at(-1).reply_markup.inline_keyboard.flat().find((button) => button.text === text).callback_data.slice(6);
 
 test('channel lock survives restart, applies only to regular members, and can be disabled', async (t) => {
   const { send, restart } = await setup(t);
@@ -111,12 +113,13 @@ test('private buttons persist settings, exclude outsiders, and support follow-up
   const { send, callback, restart, calls } = await setup(t, '@example_group', '1');
   const dm = (text, extra) => send({ chat: { id: 1, type: 'private' }, text, ...extra }, 1);
   await dm('/start');
-  assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'panel:profanity'));
-  await callback('profanity', 2);
+  assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'panel:profanity:on'));
+  await callback('profanity:on', 2);
   assert.ok(!calls.some(({ method }) => method === 'editMessageText'));
   await callback('rules');
   await dm('Без мата');
-  await callback('profanity');
+  await callback(clicked(calls, 'Сохранить'));
+  await callback('profanity:on');
   assert.equal(calls.at(-1).method, 'editMessageText');
   assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.text.startsWith('🟢 Мат')));
   await restart();
@@ -125,13 +128,14 @@ test('private buttons persist settings, exclude outsiders, and support follow-up
   assert.deepEqual(await send({ text: 'рубля' }), []);
   assert.deepEqual(await send({ text: 'блять' }), ['getChatMember', 'sendMessage']);
   assert.match(calls.at(-1).text, /без мата/);
-  await callback('links');
+  await callback('links:on');
   const link = (text) => ({ text, entities: [{ offset: 0, length: text.length, type: 'url' }] });
   assert.deepEqual(await send(link('https://t.me/linked_channel/10')), ['getChat']);
   await send(link('https://t.me/foreign_channel/10'));
   assert.ok(calls.some(({ method }) => method === 'deleteMessage'));
   await callback('allow');
   await dm('@foreign_channel');
+  await callback(clicked(calls, 'Сохранить'));
   assert.deepEqual(await send(link('https://t.me/foreign_channel/10')), []);
 });
 
@@ -145,7 +149,7 @@ test('message links resolve to the right group and failed moderation is reported
   await dm('/del https://t.me/foreign_channel/10?comment=42');
   assert.ok(!calls.some(({ method }) => method === 'deleteMessage'));
   await dm('/warn', { reply_to_message: { forward_origin: { type: 'user', sender_user: { id: 2 } } } });
-  assert.equal(calls.at(-1).text, 'Предупреждений у участника: 1.');
+  assert.match(calls.at(-1).text, /^Предупреждений у участника: 1\./);
   reject('deleteMessage');
   await dm('/del https://t.me/example_group/19');
   assert.match(calls.at(-1).text, /Delete Messages/);
@@ -179,13 +183,109 @@ test('moderation and settings are scoped to the group and the intended bot', asy
   await restart();
   await send({ ...command('/warn'), reply_to_message: referenced }, 1, 100);
   await send({ ...command('/warns'), reply_to_message: referenced }, 1);
-  assert.equal(calls.at(-1).text, 'Предупреждений у участника: 1.');
+  assert.match(calls.at(-1).text, /^Предупреждений у участника: 1\./);
   await send({ ...command('/ban'), reply_to_message: { from: { id: 1 } } }, 1);
   assert.ok(!calls.some((call) => call.method === 'banChatMember'));
   await send({ ...command('/mute'), reply_to_message: referenced }, 1);
   assert.equal(calls.find((call) => call.method === 'restrictChatMember').permissions.can_send_messages, false);
   await send(command('/unmute 3'), 1);
   assert.equal(calls.find((call) => call.method === 'restrictChatMember').permissions.can_send_messages, true);
+});
+
+test('stale buttons set an explicit state and edits require the most recent draft', async (t) => {
+  const { send, callback, calls, readState } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  await callback('forwardAll:on');
+  await callback('forwardAll:on');
+  assert.equal((await readState()).locks.forward, true);
+  await callback('forwardAll');
+  assert.equal((await readState()).locks.forward, true);
+  await callback('forward:on');
+  assert.equal((await readState()).locks.forwardchannel, undefined);
+  await dm('/setrules Тестовые правила');
+  const old = clicked(calls, 'Сохранить');
+  assert.equal((await readState()).rules, undefined);
+  await dm('/setrules Настоящие правила');
+  const current = clicked(calls, 'Сохранить');
+  await callback(old);
+  assert.match(calls.at(-1).text, /устарело/);
+  await callback(current, 2);
+  assert.equal((await readState()).rules, undefined);
+  await callback(current);
+  assert.equal((await readState()).rules, 'Настоящие правила');
+});
+
+test('ban confirmation is scoped, warns about history, and can only be used once', async (t) => {
+  const { send, callback, calls } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  await dm('/ban 2 10m');
+  assert.match(calls.at(-1).text, /удалит его предыдущие сообщения/);
+  assert.ok(!calls.some(({ method }) => method === 'banChatMember'));
+  const cancel = clicked(calls, 'Отмена');
+  const stale = clicked(calls, 'Подтвердить бан');
+  await callback(cancel);
+  await callback(stale);
+  assert.ok(!calls.some(({ method }) => method === 'banChatMember'));
+  await dm('/ban 2 10m');
+  const confirm = clicked(calls, 'Подтвердить бан');
+  await callback(confirm);
+  const ban = calls.find(({ method }) => method === 'banChatMember');
+  assert.equal(ban.user_id, 2);
+  assert.ok(ban.until_date >= Date.now() / 1000 + 598);
+  await callback(confirm);
+  assert.ok(!calls.some(({ method }) => method === 'banChatMember'));
+});
+
+test('custom blocklist, reports, and warning limit run only when configured', async (t) => {
+  const { send, callback, calls, readState } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  await callback('blocklist');
+  await dm('Тестовая фраза');
+  await callback(clicked(calls, 'Сохранить'));
+  await send({ text: 'Это тестовая, фраза!' });
+  assert.match(calls.at(-1).text, /фильтр фраз/);
+  assert.ok(!calls.some(({ method }) => method === 'deleteMessage'));
+  await callback('invites:on');
+  const invite = 'https://t.me/+demoHash';
+  await send({ text: invite, entities: [{ type: 'url', offset: 0, length: invite.length }] });
+  assert.ok(calls.some(({ method }) => method === 'deleteMessage'));
+  await callback('reports:on');
+  const report = { ...command('/report тест'), reply_to_message: { message_id: 17, from: { id: 4 } } };
+  await send(report);
+  assert.equal(calls[0].chat_id, 1);
+  assert.match(calls[0].text, /t.me\/example_group\/17/);
+  await send(report);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].chat_id, group.id);
+  await dm('/setwarnlimit 1 10m');
+  await callback(clicked(calls, 'Сохранить'));
+  await dm('/warn 4 спам');
+  assert.ok(calls.some(({ method }) => method === 'restrictChatMember'));
+  await dm('/warns 4');
+  assert.match(calls.at(-1).text, /спам/);
+  await dm('/resetwarn 4');
+  assert.match(calls.at(-1).text, /0/);
+  assert.ok((await readState()).journal.some(({ text }) => text.includes('Жалоба')));
+});
+
+test('backup exports settings, keeps private journal out and restores only after confirmation', async (t) => {
+  const { send, callback, calls, readState } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  await dm('/setrules До импорта');
+  await callback(clicked(calls, 'Сохранить'));
+  await dm('/warn 4 Спам');
+  await dm('/export');
+  const file = calls.find((call) => call.method === 'sendDocument').form.get('document');
+  const exported = JSON.parse(await file.text());
+  assert.equal(exported.settings.rules, 'До импорта');
+  assert.equal(exported.settings.journal, undefined);
+  assert.equal(exported.settings.warnings, undefined);
+  exported.settings.rules = 'После импорта';
+  await dm('/import ' + JSON.stringify(exported));
+  assert.equal((await readState()).rules, 'До импорта');
+  await callback(clicked(calls, 'Сохранить'));
+  assert.equal((await readState()).rules, 'После импорта');
+  assert.equal((await readState()).warnings[4], 1);
 });
 
 test('welcome and anti-flood are opt-in', async (t) => {

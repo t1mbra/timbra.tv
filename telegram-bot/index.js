@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { commands, createModerator, groupCommands } from './moderation.js';
 import { openState } from './state.js';
+import { maxBackupBytes } from './backup.js';
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const stateFile = process.env.TELEGRAM_STATE_FILE ||
@@ -11,10 +12,11 @@ async function api(method, params = {}, signal) {
   let result;
   try {
     const timeout = AbortSignal.timeout(method === 'getUpdates' ? 40_000 : 10_000);
+    const multipart = params instanceof FormData;
     const response = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      headers: multipart ? undefined : { 'Content-Type': 'application/json' },
+      body: multipart ? params : JSON.stringify(params),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     result = await response.json();
@@ -23,12 +25,35 @@ async function api(method, params = {}, signal) {
     throw new Error(method + ': Telegram недоступен или вернул некорректный ответ');
   }
   if (!result.ok) {
+    if (method === 'editMessageText' && result.error_code === 400 &&
+        result.description?.startsWith('Bad Request: message is not modified')) return true;
     throw Object.assign(new Error(method + ': Telegram API ' + result.error_code), {
       code: result.error_code,
       retryAfter: result.parameters?.retry_after,
     });
   }
   return result.result;
+}
+
+async function readBackup(document) {
+  if (!Number.isSafeInteger(document.file_size) || document.file_size < 1 || document.file_size > maxBackupBytes) throw new Error('Недопустимый размер файла');
+  const file = await api('getFile', { file_id: document.file_id });
+  if (!/^documents\/[\w.-]+$/.test(file.file_path ?? '') || file.file_path.endsWith('/..')) throw new Error('Недопустимый путь файла');
+  try {
+    const response = await fetch('https://api.telegram.org/file/bot' + token + '/' + file.file_path,
+      { signal: AbortSignal.timeout(10_000), redirect: 'error' });
+    if (!response.ok || !response.body) throw new Error();
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > maxBackupBytes) throw new Error();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } catch {
+    throw new Error('Не удалось загрузить резервную копию');
+  }
 }
 
 async function main() {
@@ -65,7 +90,7 @@ async function main() {
       }
     }
   }
-  const handle = createModerator({ api, state, bot, privateGroup, privateOwnerId });
+  const handle = createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup });
   const shutdown = new AbortController();
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => shutdown.abort());
