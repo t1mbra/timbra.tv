@@ -11,7 +11,7 @@ const bot = { id: 99, username: 'rogatik_bot' };
 const channelForward = { forward_origin: { type: 'channel' } };
 const command = (text) => ({ text, entities: [{ offset: 0, type: 'bot_command' }] });
 
-async function setup(t, privateGroup) {
+async function setup(t, privateGroup, privateOwnerId) {
   const directory = await mkdtemp(join(tmpdir(), 'rogatik-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'moderation.json');
@@ -29,7 +29,7 @@ async function setup(t, privateGroup) {
   const at = Date.now();
   let handle;
   const restart = async () => {
-    handle = createModerator({ api, bot, privateGroup, state: await openState(file), now: () => at });
+    handle = createModerator({ api, bot, privateGroup, privateOwnerId, state: await openState(file), now: () => at });
   };
   await restart();
   let nextId = 0;
@@ -64,7 +64,7 @@ test('channel lock survives restart, applies only to regular members, and can be
 test('private setup is owner-only, replies privately, and changes only the configured group', async (t) => {
   const { send, restart, calls } = await setup(t, '@example_group');
   const direct = (text, id = 1) => ({ ...command(text), chat: { id, type: 'private' } });
-  assert.deepEqual(await send(direct('/lock forwardchannel', 3), 3), ['getChat', 'getChatAdministrators', 'sendMessage']);
+  assert.deepEqual(await send(direct('/lock forwardchannel', 3), 3), ['getChat', 'getChatAdministrators', 'getChatMember', 'sendMessage']);
   assert.equal(calls.at(-1).chat_id, 3);
   assert.equal(calls.at(-1).text, 'Команды управления доступны только с аккаунта владельца группы.');
   assert.deepEqual(await send(command('/lock forwardchannel'), 1), []);
@@ -92,6 +92,16 @@ test('private setup is owner-only, replies privately, and changes only the confi
   await send(direct('/del https://t.me/c/123/9/17'), 1);
   assert.deepEqual(calls.at(-2), { method: 'deleteMessage', chat_id: group.id, message_id: 17 });
   assert.equal(calls.at(-1).chat_id, 1);
+});
+
+test('a verified owner ID works independently of the administrator lookup', async (t) => {
+  const { send, calls } = await setup(t, '@example_group', '2');
+  const direct = (id) => ({ chat: { id, type: 'private' }, text: '/locks' });
+  assert.deepEqual(await send(direct(1), 1), ['sendMessage']);
+  assert.match(calls.at(-1).text, /только с аккаунта владельца/);
+  assert.deepEqual(await send(direct(2), 2), ['getChat', 'sendMessage']);
+  assert.equal(calls.at(-1).text, 'Фильтры пересылок выключены.');
+  assert.equal(calls.at(-1).chat_id, 2);
 });
 
 test('moderation and settings are scoped to the group and the intended bot', async (t) => {

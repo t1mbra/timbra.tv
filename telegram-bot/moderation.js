@@ -33,7 +33,7 @@ const liftPermissions = [
 const floodWindow = 10_000;
 const groupTypes = new Set(['group', 'supergroup']);
 
-export function createModerator({ api, state, bot, privateGroup, now = Date.now }) {
+export function createModerator({ api, state, bot, privateGroup, privateOwnerId, now = Date.now }) {
   const flood = new Map();
   let lastSweep = 0;
 
@@ -133,18 +133,22 @@ export function createModerator({ api, state, bot, privateGroup, now = Date.now 
       if (!message.from || message.from.is_bot || !addressed) return;
       if (!knownCommand && command !== 'start') return reply('Такой команды нет. Отправь /start для списка команд.');
       if (!privateGroup) return reply('Управление группой в личке пока не настроено.');
-      let administrators;
+      const denied = 'Команды управления доступны только с аккаунта владельца группы.';
+      if (privateOwnerId && String(message.from.id) !== privateOwnerId) return reply(denied);
       try {
         group = await api('getChat', { chat_id: privateGroup });
-        if (groupTypes.has(group.type)) {
-          administrators = await api('getChatAdministrators', { chat_id: group.id });
+        if (!groupTypes.has(group.type)) return reply('Не удалось найти настроенную группу.');
+        if (!privateOwnerId) {
+          const administrators = await api('getChatAdministrators', { chat_id: group.id });
+          const listedOwner = administrators.some(({ status, user }) => status === 'creator' && user.id === message.from.id);
+          if (!listedOwner) {
+            const sender = await api('getChatMember', { chat_id: group.id, user_id: message.from.id });
+            if (sender.status !== 'creator') return reply(denied);
+          }
         }
       } catch (error) {
         console.warn('Личное управление: не удалось проверить владельца группы (' + (error.code ?? 'API') + ')');
-      }
-      if (!administrators) return reply('Не удалось проверить доступ к группе. Попробуй еще раз чуть позже.');
-      if (!administrators.some(({ status, user }) => status === 'creator' && user.id === message.from.id)) {
-        return reply('Команды управления доступны только с аккаунта владельца группы.');
+        return reply('Не удалось проверить доступ к группе. Попробуй еще раз чуть позже.');
       }
     }
     const chatId = group.id;
