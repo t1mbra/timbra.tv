@@ -6,7 +6,8 @@ import test from 'node:test';
 import { createModerator } from './moderation.js';
 import { openState } from './state.js';
 
-const group = { id: -100123, type: 'supergroup', username: 'example_group', title: 'Example Group' };
+const channel = { id: -100193, type: 'channel', username: 'linked_channel' };
+const group = { id: -100123, type: 'supergroup', username: 'example_group', title: 'Example Group', linked_chat_id: channel.id };
 const bot = { id: 99, username: 'rogatik_bot' };
 const channelForward = { forward_origin: { type: 'channel' } };
 const command = (text) => ({ text, entities: [{ offset: 0, type: 'bot_command' }] });
@@ -16,12 +17,18 @@ async function setup(t, privateGroup, privateOwnerId) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'moderation.json');
   const calls = [];
+  let failure;
   const api = async (method, args) => {
     calls.push({ method, ...args });
+    if (method === failure) throw Object.assign(new Error('Telegram API 403'), { code: 403 });
     if (method === 'getChatMember') {
       return { status: args.user_id === 1 ? 'administrator' : 'member' };
     }
-    if (method === 'getChat') return group;
+    if (method === 'getChat') {
+      if (args.chat_id === channel.id || args.chat_id === '@linked_channel') return channel;
+      if (args.chat_id === '@foreign_channel') return { id: -100456, type: 'channel', username: 'foreign_channel' };
+      return group;
+    }
     if (method === 'getChatAdministrators') {
       return [{ status: 'creator', user: { id: 1 } }, { status: 'administrator', user: { id: 3 } }];
     }
@@ -42,7 +49,13 @@ async function setup(t, privateGroup, privateOwnerId) {
     await handle({ update_id: updateId ?? nextId, message });
     return calls.map((call) => call.method);
   };
-  return { send, restart, calls };
+  const callback = async (action, id = 1) => {
+    calls.length = 0;
+    await handle({ update_id: ++nextId, callback_query: {
+      id: String(nextId), from: { id }, data: 'panel:' + action, message: { message_id: 5, chat: { id, type: 'private' } },
+    } });
+  };
+  return { send, callback, restart, calls, reject: (method) => { failure = method; } };
 }
 
 test('channel lock survives restart, applies only to regular members, and can be disabled', async (t) => {
@@ -51,8 +64,8 @@ test('channel lock survives restart, applies only to regular members, and can be
   assert.deepEqual(await send(channelForward), []);
   assert.deepEqual(await send(command('/lock@rogatik_bot forwardchannel'), 1), ['getChatMember', 'sendMessage']);
   await restart();
-  assert.deepEqual(await send(channelForward), ['getChatMember', 'deleteMessage']);
-  assert.deepEqual(await send({ ...channelForward, sender_chat: { id: -100999 } }), ['deleteMessage']);
+  assert.deepEqual(await send(channelForward), ['getChatMember', 'deleteMessage', 'sendMessage']);
+  assert.deepEqual(await send({ ...channelForward, sender_chat: { id: -100999 } }), ['deleteMessage', 'sendMessage']);
   assert.deepEqual(await send({ forward_origin: { type: 'user' } }), []);
   assert.deepEqual(await send({ text: 'https://t.me/some_channel/123' }), []);
   assert.deepEqual(await send(channelForward, 1), ['getChatMember']);
@@ -82,8 +95,8 @@ test('private setup is owner-only, replies privately, and changes only the confi
   await send({ chat: { id: 1, type: 'private' }, text: '/typo' }, 1);
   assert.match(calls.at(-1).text, /Отправь \/start/);
   await send(channelForward);
-  assert.equal(calls.at(-1).method, 'deleteMessage');
-  assert.equal(calls.at(-1).chat_id, group.id);
+  assert.equal(calls.at(-2).method, 'deleteMessage');
+  assert.equal(calls.at(-2).chat_id, group.id);
   assert.deepEqual(await send({ ...channelForward, chat: { id: -100321, type: 'supergroup' } }), []);
   await send(direct('/warn 2'), 1);
   assert.equal(calls.at(-1).text, 'Предупреждений у участника: 1.');
@@ -92,6 +105,54 @@ test('private setup is owner-only, replies privately, and changes only the confi
   await send(direct('/del https://t.me/c/123/9/17'), 1);
   assert.deepEqual(calls.at(-2), { method: 'deleteMessage', chat_id: group.id, message_id: 17 });
   assert.equal(calls.at(-1).chat_id, 1);
+});
+
+test('private buttons persist settings, exclude outsiders, and support follow-up text', async (t) => {
+  const { send, callback, restart, calls } = await setup(t, '@example_group', '1');
+  const dm = (text, extra) => send({ chat: { id: 1, type: 'private' }, text, ...extra }, 1);
+  await dm('/start');
+  assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'panel:profanity'));
+  await callback('profanity', 2);
+  assert.ok(!calls.some(({ method }) => method === 'editMessageText'));
+  await callback('rules');
+  await dm('Без мата');
+  await callback('profanity');
+  assert.equal(calls.at(-1).method, 'editMessageText');
+  assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.text.startsWith('🟢 Мат')));
+  await restart();
+  await dm('/rules');
+  assert.equal(calls.at(-1).text, 'Без мата');
+  assert.deepEqual(await send({ text: 'рубля' }), []);
+  assert.deepEqual(await send({ text: 'блять' }), ['getChatMember', 'sendMessage']);
+  assert.match(calls.at(-1).text, /без мата/);
+  await callback('links');
+  const link = (text) => ({ text, entities: [{ offset: 0, length: text.length, type: 'url' }] });
+  assert.deepEqual(await send(link('https://t.me/linked_channel/10')), ['getChat']);
+  await send(link('https://t.me/foreign_channel/10'));
+  assert.ok(calls.some(({ method }) => method === 'deleteMessage'));
+  await callback('allow');
+  await dm('@foreign_channel');
+  assert.deepEqual(await send(link('https://t.me/foreign_channel/10')), []);
+});
+
+test('message links resolve to the right group and failed moderation is reported privately', async (t) => {
+  const { send, calls, reject } = await setup(t, '@example_group', '1');
+  const dm = (text, extra) => send({ chat: { id: 1, type: 'private' }, text, ...extra }, 1);
+  await dm('/del https://t.me/example_group/19?thread=4');
+  assert.equal(calls.find(({ method }) => method === 'deleteMessage').message_id, 19);
+  await dm('/del https://t.me/linked_channel/10?comment=42');
+  assert.equal(calls.find(({ method }) => method === 'deleteMessage').message_id, 42);
+  await dm('/del https://t.me/foreign_channel/10?comment=42');
+  assert.ok(!calls.some(({ method }) => method === 'deleteMessage'));
+  await dm('/warn', { reply_to_message: { forward_origin: { type: 'user', sender_user: { id: 2 } } } });
+  assert.equal(calls.at(-1).text, 'Предупреждений у участника: 1.');
+  reject('deleteMessage');
+  await dm('/del https://t.me/example_group/19');
+  assert.match(calls.at(-1).text, /Delete Messages/);
+  assert.equal(calls.at(-1).chat_id, 1);
+  reject('restrictChatMember');
+  await dm('/mute 2');
+  assert.match(calls.at(-1).text, /Ban Users/);
 });
 
 test('a verified owner ID works independently of the administrator lookup', async (t) => {

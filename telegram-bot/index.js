@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { commands, createModerator } from './moderation.js';
+import { commands, createModerator, groupCommands } from './moderation.js';
 import { openState } from './state.js';
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -10,7 +10,7 @@ const stateFile = process.env.TELEGRAM_STATE_FILE ||
 async function api(method, params = {}, signal) {
   let result;
   try {
-    const timeout = AbortSignal.timeout(40_000);
+    const timeout = AbortSignal.timeout(method === 'getUpdates' ? 40_000 : 10_000);
     const response = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -44,10 +44,26 @@ async function main() {
   const privateGroup = process.env.TELEGRAM_PRIVATE_GROUP?.trim();
   const privateOwnerId = process.env.TELEGRAM_PRIVATE_OWNER_ID?.trim();
   if (privateGroup) {
+    const start = { command: 'start', description: 'Управлять группой в личке' };
     await api('setMyCommands', {
-      commands: [{ command: 'start', description: 'Управлять группой в личке' }],
+      commands: [start],
       scope: { type: 'all_private_chats' },
     });
+    try {
+      const group = await api('getChat', { chat_id: privateGroup });
+      await api('setMyCommands', { commands: groupCommands, scope: { type: 'chat', chat_id: group.id } });
+    } catch (error) {
+      console.warn('Не удалось обновить меню команд группы: ' + error.message);
+    }
+    if (privateOwnerId) {
+      try {
+        await api('setMyCommands', {
+          commands: [start, ...commands], scope: { type: 'chat', chat_id: Number(privateOwnerId) },
+        });
+      } catch (error) {
+        console.warn('Не удалось обновить меню команд в личке: ' + error.message);
+      }
+    }
   }
   const handle = createModerator({ api, state, bot, privateGroup, privateOwnerId });
   const shutdown = new AbortController();
@@ -63,7 +79,7 @@ async function main() {
       updates = await api('getUpdates', {
         offset,
         timeout: 25,
-        allowed_updates: ['message', 'edited_message'],
+        allowed_updates: ['message', 'edited_message', 'callback_query'],
       }, shutdown.signal);
     } catch (error) {
       if (shutdown.signal.aborted) break;
