@@ -199,8 +199,10 @@ test('stale buttons set an explicit state and edits require the most recent draf
   const { send, callback, calls, readState } = await setup(t, '@example_group', '1');
   const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
   await callback('forwardAll:on');
+  const enabled = await readState();
   await callback('forwardAll:on');
-  assert.equal((await readState()).locks.forward, true);
+  assert.deepEqual(await readState(), enabled);
+  assert.equal(enabled.locks.forward, true);
   await callback('forwardAll');
   assert.equal((await readState()).locks.forward, true);
   await callback('forward:on');

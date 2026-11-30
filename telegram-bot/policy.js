@@ -26,3 +26,14 @@ export function formatJournal(events) {
   return 'Последние события · UTC\n\n' + events.slice(-10).reverse().map(({ at, text }) =>
     `${new Date(at).toISOString().slice(5, 16).replace('T', ' ')} · ${text}`).join('\n');
 }
+
+export async function runModerationAction(action, reply, success, failure) {
+  try {
+    if (await action() === false) return reply(failure);
+  } catch (error) {
+    console.warn('Команда модерации отклонена: ' + error.message);
+    if (error.code === 429) return reply('Telegram ограничил частоту запросов. Попробуй чуть позже.');
+    return reply(failure);
+  }
+  return reply(success);
+}

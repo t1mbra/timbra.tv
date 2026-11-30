@@ -1,5 +1,6 @@
-import { containsProfanity, telegramHandles, hasInviteLink, matchesBlocklist, normalizePhrase } from './filters.js';
-import { durationSeconds, formatJournal, messageLink, recordEvent } from './policy.js';
+import { createContentFilter, normalizePhrase } from './filters.js';
+import { durationSeconds, formatJournal, messageLink, recordEvent, runModerationAction } from './policy.js';
+import { createMemberModerator, targetCommands } from './members.js';
 import { backupSummary, exportSettings, parseSettings } from './backup.js';
 import { noticeDefinitions, noticeMaxLength, noticeText } from './notices.js';
 import { noticePrompt, showSettings, wordModePatch } from './panel.js';
@@ -31,27 +32,30 @@ export const commands = Object.entries({
 }).map(([command, description]) => ({ command, description }));
 
 const publicCommands = new Set(['help', 'rules', 'locks', 'report']);
-const targetCommands = new Set(['warn', 'warns', 'unwarn', 'resetwarn', 'ban', 'unban', 'mute', 'unmute']);
-const unlockById = new Set(['unban', 'unmute']);
-const sendPermissions = [
-  'can_send_messages', 'can_send_audios', 'can_send_documents', 'can_send_photos',
-  'can_send_videos', 'can_send_video_notes', 'can_send_voice_notes', 'can_send_polls',
-  'can_send_other_messages', 'can_add_web_page_previews',
-];
-const liftPermissions = [
-  ...sendPermissions, 'can_react_to_messages', 'can_edit_tag', 'can_change_info',
-  'can_invite_users', 'can_pin_messages', 'can_manage_topics',
-];
 const floodWindow = 10_000;
 const groupTypes = new Set(['group', 'supergroup']);
-const settingsPages = new Set(['home', 'words', 'wordList', 'linksMenu', 'notices', 'notice', 'rulesMenu', 'welcomeMenu', 'flood', 'reportMenu', 'manual', 'warningMenu', 'restrictionMenu', 'rulesHub', 'chatSettings', 'profanityRule', 'linkRule']);
-const panelActions = new Set([...settingsPages, 'simulate', 'wordMode', 'blockAdd', 'blockRemove', 'noticeEdit', 'noticeMute', 'noticeReset', 'rulesClear', 'floodEdit', 'floodOff', 'manualInput', 'check', 'help', 'forward', 'forwardAll', 'profanity', 'links', 'rules', 'welcomeText', 'welcome', 'allow', 'more', 'blocklist', 'blockDelete', 'invites', 'reports', 'journal', 'warnLimit', 'backup', 'export', 'import']);
-const toggleActions = new Set(['forward', 'forwardAll', 'profanity', 'links', 'welcome', 'blockDelete', 'invites', 'reports']);
-const toggleLabels = {
-  forward: 'Пересылки из каналов', forwardAll: 'Все пересылки', profanity: 'Напоминания за мат',
-  links: 'Фильтр ссылок на каналы', welcome: 'Приветствие', blockDelete: 'Удаление запрещенных фраз',
-  invites: 'Фильтр приглашений', reports: 'Жалобы участников',
+const settingsPages = new Set([
+  'home', 'words', 'wordList', 'linksMenu', 'notices', 'notice', 'rulesMenu', 'welcomeMenu',
+  'flood', 'reportMenu', 'manual', 'warningMenu', 'restrictionMenu', 'rulesHub',
+  'chatSettings', 'profanityRule', 'linkRule',
+]);
+const toggles = {
+  forward: { lock: 'forwardchannel', page: 'linkRule', kind: 'forward', label: 'Пересылки из каналов' },
+  forwardAll: { lock: 'forward', page: 'linkRule', kind: 'forward', label: 'Все пересылки' },
+  links: { field: 'channelLinks', page: 'linkRule', kind: 'channel', label: 'Фильтр ссылок на каналы' },
+  invites: { field: 'inviteLinks', page: 'linkRule', kind: 'invite', label: 'Фильтр приглашений' },
+  profanity: { field: 'profanity', page: 'profanityRule', label: 'Напоминания за мат' },
+  welcome: { field: 'welcomeEnabled', page: 'welcomeMenu', label: 'Приветствие' },
+  // Existing messages in Telegram can still contain this callback.
+  blockDelete: { field: 'blockDelete', page: 'words', label: 'Удаление запрещенных фраз' },
+  reports: { field: 'reports', page: 'reportMenu', label: 'Жалобы участников' },
 };
+const panelActions = new Set([
+  ...settingsPages, ...Object.keys(toggles),
+  'simulate', 'wordMode', 'blockAdd', 'blockRemove', 'noticeEdit', 'noticeMute', 'noticeReset',
+  'rulesClear', 'floodEdit', 'floodOff', 'manualInput', 'check', 'help', 'rules', 'welcomeText',
+  'allow', 'more', 'blocklist', 'journal', 'warnLimit', 'backup', 'export', 'import',
+]);
 
 const ruleCards = {
   forward: 'linkRule:forward', channel: 'linkRule:channel', invite: 'linkRule:invite',
@@ -76,17 +80,6 @@ function messageMatchesChat(peer, chat) {
   return peer === String(chat.id) || peer === '@' + chat.username?.toLowerCase();
 }
 
-async function confirmAction(action, reply, success, failure, invalid = failure) {
-  try {
-    if (await action() === false) return reply(invalid);
-  } catch (error) {
-    console.warn('Команда модерации отклонена: ' + error.message);
-    if (error.code === 429) return reply('Telegram ограничил частоту запросов. Попробуй чуть позже.');
-    return reply(failure);
-  }
-  return reply(success);
-}
-
 export function createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup, now = Date.now }) {
   const flood = new Map();
   let lastSweep = 0;
@@ -94,54 +87,9 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
   let textPrompt;
   let pendingBan;
   let pendingDelete;
-  const channelCache = new Map();
+  const evaluateContent = createContentFilter(api, now);
   const lastNotice = new Map();
   const lastReport = new Map();
-
-  async function outsideChannel(message, group, chat, diagnostic) {
-    for (const name of telegramHandles(message)) {
-      if (name === group.username?.toLowerCase() || chat.allowedChannels?.includes(name)) {
-        if (diagnostic) diagnostic.exception = 'Ссылка ведет в этот чат или на канал из исключений.';
-        continue;
-      }
-      let cached = channelCache.get(name);
-      if (!cached || cached.expires <= now()) {
-        try {
-          const target = await api('getChat', { chat_id: '@' + name });
-          cached = { target, expires: now() + 300_000 };
-          if (channelCache.size >= 128) channelCache.clear();
-          channelCache.set(name, cached);
-        } catch (error) {
-          if (diagnostic) diagnostic.unverified = true;
-          if (error.code !== 400) console.warn('Не удалось проверить канал: ' + error.message);
-          continue;
-        }
-      }
-      if (cached.target.type === 'channel' && cached.target.id !== group.linked_chat_id) return true;
-      if (diagnostic && cached.target.id === group.linked_chat_id) diagnostic.exception = 'Ссылка ведет на привязанный канал группы.';
-    }
-    return false;
-  }
-
-  async function evaluateContent(message, group, chat, { edited, report, diagnostic } = {}) {
-    const forwarded = message.forward_origin;
-    const channel = forwarded?.type === 'channel' && forwarded.chat;
-    const linked = Boolean(channel && group.linked_chat_id && channel.id === group.linked_chat_id);
-    const allowed = Boolean(channel && chat.allowedChannels?.includes(channel.username?.toLowerCase()));
-    const locked = forwarded && (chat.locks?.forward || forwarded.type === 'channel' && chat.locks?.forwardchannel);
-    if (locked && !linked && !allowed) return 'forward';
-    if (diagnostic && locked && (linked || allowed)) diagnostic.exception = linked
-      ? 'Пересылка из привязанного канала группы разрешена.'
-      : 'Канал, откуда переслан пост, есть в списке исключений.';
-    if (chat.inviteLinks && hasInviteLink(message)) return 'invite';
-    if (chat.channelLinks && await outsideChannel(message, group, chat, diagnostic)) return 'channel';
-    if (report) return;
-    const content = message.text ?? message.caption;
-    const blocked = !chat.blockPaused && matchesBlocklist(content, chat.blocklist);
-    if (blocked && chat.blockDelete) return 'blocked';
-    if (!edited && blocked) return 'phrase';
-    if (!edited && chat.profanity && containsProfanity(content)) return 'profanity';
-  }
 
   async function getPrivateGroup() {
     if (privateOwnerId && groupCache?.expires > now()) return groupCache.group;
@@ -171,102 +119,10 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     return false;
   }
 
-  async function moderateUser(command, args, updateId, message, group, chat, save, reply, approvedBan = false) {
-    const referenced = message.reply_to_message;
-    const privateCommand = message.chat.type === 'private';
-    const numericTarget = (privateCommand || unlockById.has(command)) && /^([1-9]\d{0,15})(?:\s+([\s\S]+))?$/.exec(args);
-    const extra = numericTarget ? (numericTarget[2] ?? '') : args;
-    const targetId = numericTarget ? Number(numericTarget[1])
-      : privateCommand ? referenced?.forward_origin?.sender_user?.id
-        : referenced?.sender_chat ? undefined : referenced?.from?.id;
-    const chatId = group.id;
-    const chatType = group.type;
-    if (!Number.isSafeInteger(targetId)) {
-      return reply(privateCommand ? 'Укажи числовой ID участника после команды или перешли его сообщение сюда и ответь на пересылку командой. Если Telegram скрывает автора пересылки, понадобится ID.' : unlockById.has(command)
-        ? 'Ответь на сообщение участника или укажи его числовой ID.'
-        : 'Ответь командой на сообщение участника.');
-    }
-    let targetIsAdmin;
-    try {
-      targetIsAdmin = targetId === bot.id || await isAdmin(chatId, targetId);
-    } catch (error) {
-      if (!privateCommand) throw error;
-      console.warn('Не удалось проверить участника: ' + error.message);
-      return reply('Не удалось проверить участника. Проверь ID и убедись, что у Рогатика есть права администратора.');
-    }
-    if (targetIsAdmin) {
-      return reply('Эта команда доступна для обычных участников.');
-    }
-    if (extra && !['ban', 'mute', 'warn'].includes(command)) return reply('Для этой команды нужен только ID или ответ на сообщение.');
-    const duration = ['ban', 'mute'].includes(command) && extra ? durationSeconds(extra.toLowerCase()) : undefined;
-    if (['ban', 'mute'].includes(command) && extra && !duration) return reply('Укажи срок от 1 минуты до 365 дней, например 10m, 2h или 3d. Без срока ограничение действует до снятия.');
-    if (command === 'ban' && duration && chatType !== 'supergroup') return reply('Временный бан доступен в супергруппе.');
-    const until = duration ? { until_date: Math.floor(now() / 1000) + duration } : {};
-    const target = { chat_id: chatId, user_id: targetId };
-    const count = chat.warnings?.[targetId] ?? 0;
-    const details = chat.warningDetails?.[targetId] ?? [];
-    const perform = async (method, parameters, success, failure) => {
-      const action = async () => {
-        const result = await api(method, parameters);
-        if (result !== false) await recordEvent(state, chatId, now, `/${command} · участник ${targetId}${duration ? ' · ' + extra : ''}`);
-        return result;
-      };
-      return confirmAction(action, reply, success, failure);
-    };
-    switch (command) {
-      case 'warns':
-        return reply('Предупреждений у участника: ' + count + '.' + (details.length ? '\n' + details.slice(-5).map((item) => '• ' + item).join('\n') : ''));
-      case 'warn':
-      case 'unwarn':
-      case 'resetwarn': {
-        const warningUpdates = chat.warningUpdates ?? [];
-        if (warningUpdates.includes(updateId)) return;
-        const next = command === 'resetwarn' ? 0 : Math.max(0, count + (command === 'warn' ? 1 : -1));
-        const warnings = { ...chat.warnings };
-        const warningDetails = { ...chat.warningDetails };
-        if (next) warnings[targetId] = next;
-        else delete warnings[targetId];
-        if (next) warningDetails[targetId] = command === 'warn' ? [...details, extra.slice(0, 160) || 'Причина не указана'].slice(-10) : details.slice(0, -1);
-        else delete warningDetails[targetId];
-        // Telegram can replay its last unacknowledged batch after a restart.
-        await save({ warnings, warningDetails, warningUpdates: [...warningUpdates.slice(-99), updateId] });
-        await recordEvent(state, chatId, now, `/${command} · участник ${targetId} · ${next}${command === 'warn' && extra ? ' · ' + extra.slice(0, 160) : ''}`);
-        const summary = 'Предупреждений у участника: ' + next + '.';
-        if (command === 'warn' && chat.warnLimit && next >= chat.warnLimit) {
-          if (next === chat.warnLimit && chat.warnMuteSeconds && chatType === 'supergroup') {
-            return perform('restrictChatMember', { ...target, until_date: Math.floor(now() / 1000) + chat.warnMuteSeconds,
-              permissions: Object.fromEntries(sendPermissions.map((key) => [key, false])), use_independent_chat_permissions: true },
-            summary + ' Достигнут лимит, временный мут выдан.', summary + ' Достигнут лимит, но Telegram отклонил мут. Проверь право Ban Users.');
-          }
-          return reply(summary + ' Достигнут настроенный лимит.');
-        }
-        return reply(summary);
-      }
-      case 'ban':
-        if (privateCommand && !approvedBan) {
-          pendingBan = { token: String(updateId), userId: message.from.id, chatId, args: String(targetId) + (duration ? ' ' + extra : ''), expires: now() + 120_000 };
-          return reply(`Забанить участника ${targetId} в «${group.title.trim()}» ${duration ? 'на ' + extra : 'бессрочно'}?` +
-            (chatType === 'supergroup' ? '\nTelegram также удалит его предыдущие сообщения. Снятие бана их не восстановит.' : ''),
-          { inline_keyboard: [[{ text: 'Подтвердить бан', callback_data: 'panel:ban:' + updateId }, { text: 'Отмена', callback_data: 'panel:banCancel:' + updateId }]] });
-        }
-        return perform('banChatMember', { ...target, ...until, revoke_messages: chatType === 'supergroup' },
-          duration ? 'Участник забанен на ' + extra + '.' : 'Участник забанен.', 'Не удалось забанить участника. Проверь право Ban Users и ID участника.');
-      case 'unban':
-        return perform('unbanChatMember', { ...target, only_if_banned: true },
-          'Запрет на вступление снят.', 'Не удалось разбанить участника. Проверь право Ban Users и ID участника.');
-      case 'mute':
-      case 'unmute': {
-        if (chatType !== 'supergroup') return reply('Мут доступен в супергруппе.');
-        const lifting = command === 'unmute';
-        const permissions = Object.fromEntries(
-          (lifting ? liftPermissions : sendPermissions).map((key) => [key, lifting]),
-        );
-        const success = lifting ? 'Мут снят.' : duration ? 'Мут выдан на ' + extra + '.' : 'Мут выдан. Чтобы снять его, используй /unmute.';
-        return perform('restrictChatMember', { ...target, ...until, permissions, use_independent_chat_permissions: true }, success,
-          'Не удалось изменить ограничения участника. Проверь право Ban Users и ID участника.');
-      }
-    }
-  }
+  const moderateMember = createMemberModerator({
+    api, state, bot, now, isAdmin,
+    requestBan: (request) => { pendingBan = request; },
+  });
 
   return async function handle(update) {
     const callback = update.callback_query;
@@ -332,7 +188,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
 
     const button = (text, action) => ({ text, callback_data: 'panel:' + action });
     const manualReply = (text) => reply(text, { inline_keyboard: [[button('К ручной модерации', 'manual')]] });
-    const deleteById = (id) => confirmAction(async () => {
+    const deleteById = (id) => runModerationAction(async () => {
       const result = await deleteMessage(id);
       if (result !== false) await recordEvent(state, chatId, now, `/del · сообщение ${id}`);
       return result;
@@ -408,7 +264,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
           console.warn('Не удалось записать подтверждение бана: ' + error.message);
           return reply('Не удалось записать подтверждение. Бан отменен, повтори команду при необходимости.');
         }
-        return moderateUser('ban', pending.args, update.update_id, message, group, chat, save, reply, true);
+        return moderateMember({ command: 'ban', args: pending.args, updateId: update.update_id, message, group, chat, save, reply, approvedBan: true });
       }
       if (panelAction === 'save' && !pending.patch) return reply('Сначала пришли текст для предпросмотра.');
       if (panelAction === 'save') {
@@ -495,32 +351,27 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         case 'floodEdit': return askText('setflood', 'Отправь число от 3 до 50. Рогатик удалит сообщения участника сверх этого лимита за 10 секунд.', 'flood');
         case 'floodOff': return draft({ floodLimit: 0 }, 'Выключить удаление сообщений за частую отправку?', 'антифлуд', 'flood');
       }
-      if (toggleActions.has(panelAction) && !['on', 'off'].includes(selection)) return showPanel(chat, 'Панель обновлена.');
+      const setting = toggles[panelAction];
+      if (!setting) return;
+      if (selection !== 'on' && selection !== 'off') return showPanel(chat, 'Панель обновлена.');
       const enabled = selection === 'on';
-      const kind = { links: 'channel', invites: 'invite', forward: 'forward', forwardAll: 'forward' }[panelAction];
-      const parent = kind ? 'linkRule' : { blockDelete: 'words', profanity: 'profanityRule', reports: 'reportMenu', welcome: 'welcomeMenu' }[panelAction];
+      const { lock, field, page: parent, kind, label } = setting;
       if (panelAction === 'reports' && enabled && !privateOwnerId) return page(parent, chat, 'Для личных жалоб нужен настроенный получатель.');
       if (panelAction === 'forward' && chat.locks?.forward) return page(parent, chat, 'Сначала выключи «Удалять все пересылки».', kind);
-      const changes = {
-        forward: { locks: { ...chat.locks, forwardchannel: enabled } },
-        forwardAll: { locks: { ...chat.locks, forward: enabled } },
-        profanity: { profanity: enabled },
-        links: { channelLinks: enabled },
-        welcome: { welcomeEnabled: enabled },
-        blockDelete: { blockDelete: enabled, blockPaused: false },
-        invites: { inviteLinks: enabled },
-        reports: { reports: enabled },
-      }[panelAction];
-      if (panelAction === 'welcome' && !chat.welcome && changes.welcomeEnabled) {
+      if (panelAction === 'welcome' && enabled && !chat.welcome) {
         return askText('setwelcome', 'Сначала отправь текст приветствия. Затем включи приветствие в панели.', 'welcomeMenu');
       }
-      if (JSON.stringify({ ...chat, ...changes }) !== JSON.stringify(chat)) {
+      const changed = lock ? chat.locks?.[lock] !== enabled
+        : chat[field] !== enabled || (panelAction === 'blockDelete' && chat.blockPaused !== false);
+      if (changed) {
+        const changes = lock ? { locks: { ...chat.locks, [lock]: enabled } } : { [field]: enabled };
+        if (panelAction === 'blockDelete') changes.blockPaused = false;
         try { await save(changes); }
         catch (error) {
           console.warn('Не удалось сохранить настройки: ' + error.message);
           return reply('Не удалось изменить настройку. Попробуй еще раз.');
         }
-        await recordEvent(state, chatId, now, `${toggleLabels[panelAction]}: ${enabled ? 'вкл.' : 'выкл.'}`);
+        await recordEvent(state, chatId, now, `${label}: ${enabled ? 'вкл.' : 'выкл.'}`);
       }
       return page(parent, state.get(chatId), 'Настройки сохранены.', kind);
     }
@@ -581,7 +432,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     if (!direct && !publicCommands.has(command) && (privateOnly || !(await senderIsAdmin()))) return;
     if (targetCommands.has(command)) {
       const answer = direct ? (text, markup) => markup ? reply(text, markup) : manualReply(text) : reply;
-      return moderateUser(command, args, update.update_id, message, group, chat, save, answer);
+      return moderateMember({ command, args, updateId: update.update_id, message, group, chat, save, reply: answer });
     }
 
     switch (command) {
