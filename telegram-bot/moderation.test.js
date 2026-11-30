@@ -22,6 +22,7 @@ async function setup(t, privateGroup, privateOwnerId) {
     calls.push(args instanceof FormData ? { method, form: args } : { method, ...args });
     if (method === failure) throw Object.assign(new Error('Telegram API 403'), { code: 403 });
     if (method === 'getChatMember') {
+      if (args.user_id === bot.id) return { status: 'administrator', can_delete_messages: true, can_restrict_members: false };
       return { status: args.user_id === 1 ? 'administrator' : 'member' };
     }
     if (method === 'getChat') {
@@ -40,13 +41,13 @@ async function setup(t, privateGroup, privateOwnerId) {
   };
   await restart();
   let nextId = 0;
-  const send = async (extra, sender = 2, updateId) => {
+  const send = async (extra, sender = 2, updateId, edited = false) => {
     calls.length = 0;
     const message = {
       chat: group, from: { id: sender }, date: Math.floor(at / 1000),
       message_id: ++nextId, ...extra,
     };
-    await handle({ update_id: updateId ?? nextId, message });
+    await handle({ update_id: updateId ?? nextId, [edited ? 'edited_message' : 'message']: message });
     return calls.map((call) => call.method);
   };
   const callback = async (action, id = 1) => {
@@ -89,10 +90,10 @@ test('private setup is owner-only, replies privately, and changes only the confi
   assert.equal(calls.at(-1).chat_id, 1);
   await send(direct('/lock forwardchannel'), 1);
   assert.equal(calls.at(-1).chat_id, 1);
-  assert.equal(calls.at(-1).text, 'Фильтр forwardchannel включен.');
+  assert.equal(calls.at(-1).text, 'Бот будет удалять пересылки из каналов.');
   await restart();
   await send({ chat: { id: 1, type: 'private' }, text: ' /locks ' }, 1);
-  assert.equal(calls.at(-1).text, 'Включено: forwardchannel');
+  assert.equal(calls.at(-1).text, 'Удаляются пересылки из каналов.');
   assert.equal(calls.at(-1).chat_id, 1);
   await send({ chat: { id: 1, type: 'private' }, text: '/typo' }, 1);
   assert.match(calls.at(-1).text, /Отправь \/start/);
@@ -113,6 +114,7 @@ test('private buttons persist settings, exclude outsiders, and support follow-up
   const { send, callback, restart, calls } = await setup(t, '@example_group', '1');
   const dm = (text, extra) => send({ chat: { id: 1, type: 'private' }, text, ...extra }, 1);
   await dm('/start');
+  await callback(clicked(calls, 'Слова и фразы · список пуст'));
   assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'panel:profanity:on'));
   await callback('profanity:on', 2);
   assert.ok(!calls.some(({ method }) => method === 'editMessageText'));
@@ -121,7 +123,7 @@ test('private buttons persist settings, exclude outsiders, and support follow-up
   await callback(clicked(calls, 'Сохранить'));
   await callback('profanity:on');
   assert.equal(calls.at(-1).method, 'editMessageText');
-  assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.text.startsWith('🟢 Мат')));
+  assert.ok(calls.at(-1).reply_markup.inline_keyboard.flat().some((b) => b.text.startsWith('🟢 Напоминание за мат')));
   await restart();
   await dm('/rules');
   assert.equal(calls.at(-1).text, 'Без мата');
@@ -300,4 +302,155 @@ test('welcome and anti-flood are opt-in', async (t) => {
   for (let i = 0; i < 3; i++) assert.deepEqual(await send({ text: 'Привет' }), []);
   assert.deepEqual(await send({ text: 'Привет' }), ['getChatMember', 'deleteMessage']);
   assert.deepEqual(await send({ text: 'Привет' }, 3), []);
+});
+
+test('owner can find the word filter, add and remove entries, and turn deletion on or off', async (t) => {
+  const { send, callback, restart, calls, readState } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  const click = (text) => callback(clicked(calls, text));
+  await dm('/start');
+  await click('Слова и фразы · список пуст');
+  await click('Удалять сообщение');
+  assert.match(calls.at(-1).text, /Сначала добавь/);
+  await click('Добавить слова и фразы');
+  await dm('Тестовое слово\nСпам');
+  assert.match(calls.at(-1).text, /список после сохранения/i);
+  assert.equal((await readState()).blocklist, undefined);
+  await click('Сохранить');
+  await click('Удалять сообщение');
+  await restart();
+  assert.deepEqual(await send({ text: 'Спамить нельзя' }), []);
+  assert.ok((await send({ caption: 'Это ТЕСТОВОЕ, слово!' })).includes('deleteMessage'));
+  assert.ok((await send({ text: 'спам' }, 4, undefined, true)).includes('deleteMessage'));
+  assert.deepEqual(await send({ text: 'спам' }, 1), ['getChatMember']);
+  await dm('/start');
+  await click('Слова и фразы · удалять сообщение');
+  await click('Посмотреть и изменить список');
+  await click('Убрать из списка');
+  await dm('спам');
+  await click('Сохранить');
+  assert.deepEqual((await readState()).blocklist, ['тестовое слово']);
+  await click('К словам и фразам');
+  await click('Выключить фильтр списка');
+  assert.deepEqual(await send({ text: 'Тестовое слово' }), []);
+  assert.deepEqual((await readState()).blocklist, ['тестовое слово']);
+});
+
+test('each deletion reason is configurable with preview, cancel, restart, reset and mute', async (t) => {
+  const { send, callback, restart, calls, readState, reject } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  const click = (text) => callback(clicked(calls, text));
+  await dm('/start');
+  await click('Причины удаления');
+  await click('Ссылка на сторонний канал');
+  await click('Изменить текст');
+  await dm('Тестовый черновик');
+  assert.match(calls.at(-1).text, /Имя, Тестовый черновик/);
+  await click('Отмена');
+  assert.equal((await readState()).notices, undefined);
+  await click('Изменить текст');
+  await dm('Убрала ссылку. Отправь сообщение еще раз без нее.');
+  await click('Сохранить');
+  await callback('links:on');
+  await callback('forwardAll:on');
+  await restart();
+
+  const text = 'https://t.me/foreign_channel/1';
+  const link = { text, entities: [{ offset: 0, length: text.length, type: 'url' }] };
+  await send({ ...link, is_topic_message: true, message_thread_id: 17 });
+  assert.equal(calls.at(-1).text, 'Убрала ссылку. Отправь сообщение еще раз без нее.');
+  assert.equal(calls.at(-1).message_thread_id, 17);
+  await send(channelForward);
+  assert.match(calls.at(-1).text, /Пересылка удалена/);
+
+  await callback('notice:channel');
+  await click('Не отправлять уведомление');
+  await click('Сохранить');
+  assert.ok((await send(link, 8)).includes('deleteMessage'));
+  assert.ok(calls.every(({ method }) => method !== 'sendMessage'));
+  await clickNotice('channel', 'Использовать стандартный текст');
+  await click('Сохранить');
+  await send(link, 9);
+  assert.match(calls.at(-1).text, /сторонний канал/);
+  reject('deleteMessage');
+  await assert.rejects(send(link, 11), /403/);
+  assert.ok(calls.every(({ method }) => method !== 'sendMessage'));
+  assert.ok((await readState()).journal.filter(({ text }) => text.includes('Ссылка на сторонний канал')).length >= 5);
+
+  async function clickNotice(key, text) {
+    await callback('notice:' + key);
+    await click(text);
+  }
+});
+
+test('manual panel scopes deletion to the selected group and requires explicit confirmation', async (t) => {
+  const { send, callback, calls } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  const click = (text) => callback(clicked(calls, text));
+  await dm('/start');
+  await click('Проверка прав');
+  assert.match(calls.at(-1).text, /Delete Messages: есть/);
+  assert.match(calls.at(-1).text, /Ban Users: нет/);
+  await click('К панели');
+  await click('Ручная модерация');
+  await click('Удалить сообщение по ссылке');
+  await dm('https://t.me/example_group/22');
+  assert.ok(calls.every(({ method }) => method !== 'deleteMessage'));
+  const confirm = clicked(calls, 'Подтвердить удаление');
+  await click('Отмена');
+  await callback(confirm);
+  assert.ok(calls.every(({ method }) => method !== 'deleteMessage'));
+  await callback('manualInput:del');
+  await dm('https://t.me/example_group/22');
+  await click('Подтвердить удаление');
+  assert.equal(calls.find(({ method }) => method === 'deleteMessage').message_id, 22);
+  await callback('manualInput:warn');
+  await dm('7 флуд');
+  assert.match(calls.at(-1).text, /Предупреждений у участника: 1/);
+});
+
+test('settings navigation provides clear states, restores old backups and returns to the edited section', async (t) => {
+  const { send, callback, calls, readState } = await setup(t, '@example_group', '1');
+  const dm = (text) => send({ chat: { id: 1, type: 'private' }, text }, 1);
+  const click = (text) => callback(clicked(calls, text));
+  await dm('/start');
+  await click('Правила чата');
+  await click('Задать правила');
+  await dm('Наши правила');
+  await click('Сохранить');
+  assert.match(calls.at(-1).text, /Правила чата.*Наши правила/s);
+  await click('К панели');
+  await click('Приветствие · выкл.');
+  await click('Задать текст');
+  await dm('Рады видеть в чате!');
+  await click('Сохранить');
+  await click('⚪ Отправлять приветствие');
+  assert.match(calls.at(-1).text, /Приветствие новых участников · вкл./);
+  await click('К панели');
+  await click('Антифлуд · выкл.');
+  await click('Задать лимит');
+  await dm('2');
+  assert.match(calls.at(-1).text, /от 3 до 50/);
+  await dm('5');
+  await click('Сохранить');
+  await click('Сообщение после удаления');
+  await click('Использовать стандартный текст');
+  await click('Сохранить');
+  assert.match(calls.at(-1).text, /Стандартный текст/);
+  await dm('/export');
+  const file = calls.find((call) => call.method === 'sendDocument').form.get('document');
+  const backup = JSON.parse(await file.text());
+  assert.match(backup.settings.notices.flood, /лимита частоты/);
+  delete backup.settings.notices;
+  delete backup.settings.blockPaused;
+  await dm('/import ' + JSON.stringify(backup));
+  await click('Сохранить');
+  assert.deepEqual((await readState()).notices, {});
+  assert.equal((await readState()).blockPaused, false);
+  await click('Жалобы · выкл.');
+  await click('⚪ Принимать жалобы');
+  assert.match(calls.at(-1).text, /Жалобы участников · вкл./);
+  await click('К панели');
+  await click('Журнал');
+  assert.match(calls.at(-1).text, /Последние события/);
 });
