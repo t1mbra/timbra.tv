@@ -7,10 +7,10 @@ export function durationSeconds(value) {
   return seconds >= 60 && seconds <= 365 * 86400 ? seconds : undefined;
 }
 
-export async function recordEvent(state, chatId, now, text) {
+export async function recordEvent(state, chatId, now, text, rule) {
   try {
     const chat = state.get(chatId);
-    await state.save(chatId, { ...chat, journal: [...(chat.journal ?? []).slice(1 - historyLimit), { at: now(), text }] });
+    await state.save(chatId, { ...chat, journal: [...(chat.journal ?? []).slice(1 - historyLimit), { at: now(), text, ...(rule && { rule }) }] });
   } catch (error) {
     console.warn('Не удалось записать событие модерации: ' + error.message);
   }

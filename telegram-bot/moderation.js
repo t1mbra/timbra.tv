@@ -44,13 +44,18 @@ const liftPermissions = [
 ];
 const floodWindow = 10_000;
 const groupTypes = new Set(['group', 'supergroup']);
-const settingsPages = new Set(['home', 'words', 'wordList', 'linksMenu', 'notices', 'notice', 'rulesMenu', 'welcomeMenu', 'flood', 'reportMenu', 'manual', 'warningMenu', 'restrictionMenu']);
-const panelActions = new Set([...settingsPages, 'wordMode', 'blockAdd', 'blockRemove', 'noticeEdit', 'noticeMute', 'noticeReset', 'rulesClear', 'floodEdit', 'floodOff', 'manualInput', 'check', 'help', 'forward', 'forwardAll', 'profanity', 'links', 'rules', 'welcomeText', 'welcome', 'allow', 'more', 'blocklist', 'blockDelete', 'invites', 'reports', 'journal', 'warnLimit', 'backup', 'export', 'import']);
+const settingsPages = new Set(['home', 'words', 'wordList', 'linksMenu', 'notices', 'notice', 'rulesMenu', 'welcomeMenu', 'flood', 'reportMenu', 'manual', 'warningMenu', 'restrictionMenu', 'rulesHub', 'chatSettings', 'profanityRule', 'linkRule']);
+const panelActions = new Set([...settingsPages, 'simulate', 'wordMode', 'blockAdd', 'blockRemove', 'noticeEdit', 'noticeMute', 'noticeReset', 'rulesClear', 'floodEdit', 'floodOff', 'manualInput', 'check', 'help', 'forward', 'forwardAll', 'profanity', 'links', 'rules', 'welcomeText', 'welcome', 'allow', 'more', 'blocklist', 'blockDelete', 'invites', 'reports', 'journal', 'warnLimit', 'backup', 'export', 'import']);
 const toggleActions = new Set(['forward', 'forwardAll', 'profanity', 'links', 'welcome', 'blockDelete', 'invites', 'reports']);
 const toggleLabels = {
   forward: 'Пересылки из каналов', forwardAll: 'Все пересылки', profanity: 'Напоминания за мат',
   links: 'Фильтр ссылок на каналы', welcome: 'Приветствие', blockDelete: 'Удаление запрещенных фраз',
   invites: 'Фильтр приглашений', reports: 'Жалобы участников',
+};
+
+const ruleCards = {
+  forward: 'linkRule:forward', channel: 'linkRule:channel', invite: 'linkRule:invite',
+  blocked: 'words', phrase: 'words', profanity: 'profanityRule', flood: 'flood',
 };
 
 export const groupCommands = commands.filter(({ command }) => publicCommands.has(command));
@@ -93,9 +98,12 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
   const lastNotice = new Map();
   const lastReport = new Map();
 
-  async function outsideChannel(message, group, chat) {
+  async function outsideChannel(message, group, chat, diagnostic) {
     for (const name of telegramHandles(message)) {
-      if (name === group.username?.toLowerCase() || chat.allowedChannels?.includes(name)) continue;
+      if (name === group.username?.toLowerCase() || chat.allowedChannels?.includes(name)) {
+        if (diagnostic) diagnostic.exception = 'Ссылка ведет в этот чат или на канал из исключений.';
+        continue;
+      }
       let cached = channelCache.get(name);
       if (!cached || cached.expires <= now()) {
         try {
@@ -104,13 +112,35 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
           if (channelCache.size >= 128) channelCache.clear();
           channelCache.set(name, cached);
         } catch (error) {
+          if (diagnostic) diagnostic.unverified = true;
           if (error.code !== 400) console.warn('Не удалось проверить канал: ' + error.message);
           continue;
         }
       }
       if (cached.target.type === 'channel' && cached.target.id !== group.linked_chat_id) return true;
+      if (diagnostic && cached.target.id === group.linked_chat_id) diagnostic.exception = 'Ссылка ведет на привязанный канал группы.';
     }
     return false;
+  }
+
+  async function evaluateContent(message, group, chat, { edited, report, diagnostic } = {}) {
+    const forwarded = message.forward_origin;
+    const channel = forwarded?.type === 'channel' && forwarded.chat;
+    const linked = Boolean(channel && group.linked_chat_id && channel.id === group.linked_chat_id);
+    const allowed = Boolean(channel && chat.allowedChannels?.includes(channel.username?.toLowerCase()));
+    const locked = forwarded && (chat.locks?.forward || forwarded.type === 'channel' && chat.locks?.forwardchannel);
+    if (locked && !linked && !allowed) return 'forward';
+    if (diagnostic && locked && (linked || allowed)) diagnostic.exception = linked
+      ? 'Пересылка из привязанного канала группы разрешена.'
+      : 'Канал, откуда переслан пост, есть в списке исключений.';
+    if (chat.inviteLinks && hasInviteLink(message)) return 'invite';
+    if (chat.channelLinks && await outsideChannel(message, group, chat, diagnostic)) return 'channel';
+    if (report) return;
+    const content = message.text ?? message.caption;
+    const blocked = !chat.blockPaused && matchesBlocklist(content, chat.blocklist);
+    if (blocked && chat.blockDelete) return 'blocked';
+    if (!edited && blocked) return 'phrase';
+    if (!edited && chat.profanity && containsProfanity(content)) return 'profanity';
   }
 
   async function getPrivateGroup() {
@@ -261,9 +291,9 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     let command = addressed ? parsed[1].toLowerCase() : '';
     let args = addressed ? (parsed[3] ?? '').trim() : '';
     const prompt = textPrompt;
-    if (direct && !addressed && !update.edited_message && !message.forward_origin &&
+    if (direct && !addressed && !update.edited_message && (!message.forward_origin || prompt?.command === 'simulate') &&
         message.from?.id === textPrompt?.userId && textPrompt?.expires > now() && !textPrompt.patch &&
-        (message.text?.trim() && !message.text.trimStart().startsWith('/') || textPrompt.command === 'import' && message.document)) {
+        (prompt.command === 'simulate' || message.text?.trim() && !message.text.trimStart().startsWith('/') || textPrompt.command === 'import' && message.document)) {
       command = prompt.command;
       args = message.text?.trim() ?? '';
     }
@@ -272,7 +302,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     let group = message.chat;
     if (direct) {
       if (!message.from || message.from.is_bot || !command) return;
-      if (!knownCommand && !['start', 'panel', 'allowchannels', 'blocklist', 'blockAdd', 'blockRemove', 'noticeEdit'].includes(command)) return reply('Такой команды нет. Отправь /start, чтобы открыть панель.');
+      if (!knownCommand && !['start', 'panel', 'allowchannels', 'blocklist', 'blockAdd', 'blockRemove', 'noticeEdit', 'simulate'].includes(command)) return reply('Такой команды нет. Отправь /start, чтобы открыть панель.');
       if (!privateGroup) return reply('Управление группой в личке пока не настроено.');
       const denied = 'Команды управления доступны только с аккаунта владельца группы.';
       if (privateOwnerId && String(message.from.id) !== privateOwnerId) return reply(denied);
@@ -313,7 +343,28 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     });
     const page = (action = 'home', settings = chat, status = '', value = selection) =>
       showSettings(action, { chat: settings, group, menu: showMenu, button, toggle, status, selection: value });
-    const showPanel = (settings, status) => page('home', settings, status);
+    const showJournal = () => {
+      const latest = chat.journal?.slice(-10).reverse().find((event) => Object.hasOwn(ruleCards, event.rule ?? ''));
+      return showMenu(formatJournal(chat.journal), [
+        ...(latest ? [[button('Открыть последнее сработавшее правило', ruleCards[latest.rule])]] : []),
+        [button('К панели', 'home')],
+      ]);
+    };
+    const showPanel = async (settings = chat, status = '') => {
+      const needsDelete = settings.channelLinks || settings.inviteLinks || settings.floodLimit ||
+        settings.locks?.forward || settings.locks?.forwardchannel ||
+        settings.blocklist?.length && settings.blockDelete && !settings.blockPaused;
+      let rights = '';
+      if (needsDelete) {
+        try {
+          const member = await api('getChatMember', { chat_id: chatId, user_id: bot.id });
+          if (member?.status !== 'creator' && !(member?.status === 'administrator' && member.can_delete_messages)) {
+            rights = 'Удаление недоступно: у бота нет права Delete Messages.';
+          }
+        } catch { rights = 'Telegram не подтвердил право удалять сообщения.'; }
+      }
+      return page('home', settings, [rights, status].filter(Boolean).join('\n'));
+    };
 
     const sendBackup = () => {
       const form = new FormData();
@@ -369,7 +420,9 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         await recordEvent(state, chatId, now, 'Обновлены настройки: ' + pending.label);
       }
       textPrompt = undefined;
-      return page(pending.returnPage, state.get(chatId), panelAction === 'save' ? 'Настройки сохранены.' : 'Изменения отменены.', pending.value);
+      const status = panelAction === 'save' ? 'Настройки сохранены.' : 'Изменения отменены.';
+      return pending.returnPage === 'home' ? showPanel(state.get(chatId), status)
+        : page(pending.returnPage, state.get(chatId), status, pending.value);
     }
     if (direct && textPrompt?.userId === message.from.id) textPrompt = undefined;
     if (direct && command === 'start') {
@@ -380,7 +433,12 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     if (panelAction && panelAction !== 'help' && panelAction !== 'home') {
       if (settingsPages.has(panelAction)) return page(panelAction);
       switch (panelAction) {
-        case 'more': return page('words');
+        case 'more': return page('rulesHub');
+        case 'simulate': {
+          const origin = ['channel', 'invite', 'forward'].includes(selection) ? 'linkRule' : ['words', 'profanityRule', 'rulesHub'].includes(selection) ? selection : 'rulesHub';
+          const value = origin === 'linkRule' ? selection : undefined;
+          return askText('simulate', 'Проверка правил\n\nПришли одно сообщение, фото с подписью или перешли пост. Я проверю действующие правила как для обычного участника. Проверка пройдет только здесь, в личке.', origin, value);
+        }
         case 'wordMode': {
           const patch = wordModePatch(selection);
           if (!patch) return page('words');
@@ -422,7 +480,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
           return askText(name, 'Пришли числовой ID участника.' + instruction +
             '\n\nЕсли у тебя есть его сообщение, можешь переслать его сюда и ответить на пересылку командой /' + name + '.', parent);
         }
-        case 'journal': return showMenu(formatJournal(chat.journal), [[button('К панели', 'home')]]);
+        case 'journal': return showJournal();
         case 'backup': return showMenu('Резервная копия настроек', [[button('Скачать настройки', 'export'), button('Восстановить из файла', 'import')], [button('К панели', 'home')]]);
         case 'export': return sendBackup();
         case 'import': return askText('import', 'Пришли JSON-файл резервной копии Рогатика. Я покажу настройки перед восстановлением.');
@@ -433,15 +491,16 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         case 'rules': return askText('setrules', 'Отправь новый текст правил одним сообщением.', 'rulesMenu');
         case 'rulesClear': return draft({ rules: '' }, 'Очистить правила чата?', 'правила', 'rulesMenu');
         case 'welcomeText': return askText('setwelcome', 'Отправь новый текст приветствия одним сообщением.', 'welcomeMenu');
-        case 'allow': return askText('allowchannels', 'Сейчас: ' + (chat.allowedChannels?.map((name) => '@' + name).join(', ') || 'список пуст') + '\n\nОтправь весь список @имен через пробел или «очистить». Привязанный канал группы уже разрешен.', 'linksMenu');
+        case 'allow': return askText('allowchannels', 'Сейчас: ' + (chat.allowedChannels?.map((name) => '@' + name).join(', ') || 'список пуст') + '\n\nОтправь весь список @имен через пробел или «очистить». Привязанный канал группы уже разрешен.', selection ? 'linkRule' : 'linksMenu', selection);
         case 'floodEdit': return askText('setflood', 'Отправь число от 3 до 50. Рогатик удалит сообщения участника сверх этого лимита за 10 секунд.', 'flood');
         case 'floodOff': return draft({ floodLimit: 0 }, 'Выключить удаление сообщений за частую отправку?', 'антифлуд', 'flood');
       }
       if (toggleActions.has(panelAction) && !['on', 'off'].includes(selection)) return showPanel(chat, 'Панель обновлена.');
       const enabled = selection === 'on';
-      const parent = { blockDelete: 'words', profanity: 'words', reports: 'reportMenu', welcome: 'welcomeMenu' }[panelAction] ?? 'linksMenu';
+      const kind = { links: 'channel', invites: 'invite', forward: 'forward', forwardAll: 'forward' }[panelAction];
+      const parent = kind ? 'linkRule' : { blockDelete: 'words', profanity: 'profanityRule', reports: 'reportMenu', welcome: 'welcomeMenu' }[panelAction];
       if (panelAction === 'reports' && enabled && !privateOwnerId) return page(parent, chat, 'Для личных жалоб нужен настроенный получатель.');
-      if (panelAction === 'forward' && chat.locks?.forward) return page(parent, chat, 'Сначала выключи «Удалять все пересылки».');
+      if (panelAction === 'forward' && chat.locks?.forward) return page(parent, chat, 'Сначала выключи «Удалять все пересылки».', kind);
       const changes = {
         forward: { locks: { ...chat.locks, forwardchannel: enabled } },
         forwardAll: { locks: { ...chat.locks, forward: enabled } },
@@ -463,7 +522,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         }
         await recordEvent(state, chatId, now, `${toggleLabels[panelAction]}: ${enabled ? 'вкл.' : 'выкл.'}`);
       }
-      return page(parent, state.get(chatId), 'Настройки сохранены.');
+      return page(parent, state.get(chatId), 'Настройки сохранены.', kind);
     }
 
     let admin;
@@ -475,17 +534,12 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       return admin;
     };
 
-    const forwarded = message.forward_origin;
-    const allowedForward = forwarded?.type === 'channel' && (forwarded.chat?.id === group.linked_chat_id && group.linked_chat_id ||
-      chat.allowedChannels?.includes(forwarded.chat?.username?.toLowerCase()));
-    const locked = forwarded && (chat.locks?.forward ||
-      (forwarded.type === 'channel' && chat.locks?.forwardchannel));
     async function applyFilter(key, author, deleted) {
       if (deleted && await deleteMessage(message.message_id) === false) return;
       const reason = noticeText(chat, key);
       const event = (deleted ? 'Автомодерация · удаление' : 'Автомодерация · напоминание') +
         (author ? ` · участник ${author.id}` : '') + ' · ' + noticeDefinitions[key].title;
-      if (deleted) await recordEvent(state, chatId, now, event);
+      if (deleted) await recordEvent(state, chatId, now, event, key);
       if (!reason) return;
       const cooldownKey = `${chatId}:${message.message_thread_id ?? 0}:${author?.id ?? message.sender_chat?.id ?? 0}:${key}`;
       if (lastNotice.get(cooldownKey) > now()) return;
@@ -498,23 +552,15 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       });
       if (lastNotice.size >= 512) lastNotice.clear();
       lastNotice.set(cooldownKey, now() + 60_000);
-      if (!deleted) await recordEvent(state, chatId, now, event);
+      if (!deleted) await recordEvent(state, chatId, now, event, key);
       if (notice?.message_id) setTimeout(() => deleteMessage(notice.message_id).catch(() => {}), 60_000).unref();
     }
 
     const author = message.from && !message.from.is_bot && !message.sender_chat ? message.from : undefined;
     if (!direct) {
       const isReport = command === 'report' && chat.reports && privateOwnerId && message.reply_to_message;
-      const removeForward = locked && !allowedForward;
-      const invite = chat.inviteLinks && hasInviteLink(message);
-      const channelLink = !removeForward && !invite && chat.channelLinks && await outsideChannel(message, group, chat);
-      const content = message.text ?? message.caption;
-      const blocked = !isReport && !chat.blockPaused && matchesBlocklist(content, chat.blocklist);
-      const deleteReason = removeForward ? 'forward' : invite ? 'invite' : channelLink ? 'channel' : blocked && chat.blockDelete ? 'blocked' : '';
-      const reminder = !isReport && !update.edited_message &&
-        (blocked ? 'phrase' : chat.profanity && containsProfanity(content) ? 'profanity' : '');
-      const reason = deleteReason || reminder;
-      if (reason && !(await senderIsAdmin())) return applyFilter(reason, author, Boolean(deleteReason));
+      const reason = await evaluateContent(message, group, chat, { edited: Boolean(update.edited_message), report: isReport });
+      if (reason && !(await senderIsAdmin())) return applyFilter(reason, author, Boolean(noticeDefinitions[reason].deleted));
     }
     if (update.edited_message) return;
 
@@ -539,6 +585,27 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     }
 
     switch (command) {
+      case 'simulate': {
+        if (!direct || prompt?.command !== 'simulate' || addressed) return;
+        const diagnostic = {};
+        const reason = await evaluateContent(message, group, chat, { diagnostic });
+        const definition = noticeDefinitions[reason];
+        const answer = definition && noticeText(chat, reason);
+        const decision = definition
+          ? (definition.deleted ? 'Бот удалил бы сообщение.' : 'Бот оставил бы сообщение и обработал совпадение.') + '\nПравило · ' + definition.title +
+            (answer ? '\n\nОтвет в группе:\nИмя, ' + answer : '\n\nОтвет в группе · без уведомления')
+          : diagnostic.unverified
+            ? 'Telegram не подтвердил, куда ведет одна из ссылок. Проверка ссылки не дала однозначного результата.'
+            : 'Бот оставил бы сообщение.\n' + (diagnostic.exception || 'Активные правила для содержимого не сработали.');
+        const card = ruleCards[reason];
+        const origin = prompt.value ?? prompt.returnPage;
+        const back = prompt.value ? 'linkRule:' + prompt.value : prompt.returnPage;
+        return showMenu('Результат проверки\n\n' + decision + '\n\nПроверка для обычного участника. Антифлуд и возможность удаления в группе здесь не проверяются.', [
+          ...(card ? [[button('Открыть правило', card)]] : []),
+          [button('Проверить еще сообщение', 'simulate:' + origin)],
+          [button('Назад', back)],
+        ]);
+      }
       case 'start':
       case 'panel':
         if (panelAction !== 'help') return showPanel();
@@ -577,7 +644,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         return draft(settings, 'Восстановить эти настройки для «' + group.title.trim() + '»?\n\n' + backupSummary(settings), 'восстановление из резервной копии');
       }
       case 'journal':
-        if (direct) return showMenu(formatJournal(chat.journal), [[button('К панели', 'home')]]);
+        if (direct) return showJournal();
         return;
       case 'report': {
         if (direct) return reply('Отправь /report в группе ответом на сообщение, о котором хочешь сообщить.');
@@ -591,7 +658,8 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         const link = messageLink(group, targetMessage.message_id);
         const report = `Жалоба в «${group.title}»` + (link ? '\n' + link : `\nСообщение ${targetMessage.message_id}`) + (args ? '\nПричина: ' + args.slice(0, 160) : '');
         try {
-          await api('sendMessage', { chat_id: Number(privateOwnerId), text: report, link_preview_options: { is_disabled: true } });
+          await api('sendMessage', { chat_id: Number(privateOwnerId), text: report, link_preview_options: { is_disabled: true },
+            ...(link && { reply_markup: { inline_keyboard: [[{ text: 'Открыть сообщение', url: link }]] } }), });
         } catch (error) {
           console.warn('Не удалось доставить жалобу: ' + error.message);
           return reply('Не удалось доставить жалобу. Попробуй чуть позже.');
@@ -618,10 +686,10 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       case 'allowchannels': {
         const names = args.toLowerCase().split(/[\s,]+/).filter(Boolean);
         if (args.toLowerCase() !== 'очистить' && (!names.length || names.length > 30 || names.some((name) => !/^@[a-z][a-z\d_]{3,31}$/.test(name)))) {
-          return askText(command, 'Укажи до 30 @имен через пробел или отправь «очистить».', 'linksMenu');
+          return askText(command, 'Укажи до 30 @имен через пробел или отправь «очистить».', prompt?.returnPage ?? 'linksMenu', prompt?.value);
         }
         const allowedChannels = args.toLowerCase() === 'очистить' ? [] : [...new Set(names.map((name) => name.slice(1)))];
-        return draft({ allowedChannels }, 'Разрешенные каналы: ' + (allowedChannels.map((name) => '@' + name).join(', ') || 'список пуст'), 'разрешенные каналы', 'linksMenu');
+        return draft({ allowedChannels }, 'Разрешенные каналы: ' + (allowedChannels.map((name) => '@' + name).join(', ') || 'список пуст'), 'разрешенные каналы', prompt?.returnPage ?? 'linksMenu', prompt?.value);
       }
       case 'blocklist':
       case 'blockAdd':
