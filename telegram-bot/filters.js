@@ -66,7 +66,7 @@ export function createContentFilter(api, now) {
     return false;
   }
 
-  return async function evaluateContent(message, group, chat, { edited, report, diagnostic } = {}) {
+  return async function evaluateContent(message, group, chat, { edited, report, diagnostic, skipProfanity } = {}) {
     const forwarded = message.forward_origin;
     const channel = forwarded?.type === 'channel' && forwarded.chat;
     const linked = Boolean(channel && group.linked_chat_id && channel.id === group.linked_chat_id);
@@ -83,6 +83,6 @@ export function createContentFilter(api, now) {
     const blocked = !chat.blockPaused && matchesBlocklist(content, chat.blocklist);
     if (blocked && chat.blockDelete) return 'blocked';
     if (!edited && blocked) return 'phrase';
-    if (!edited && chat.profanity && containsProfanity(content)) return 'profanity';
+    if (!edited && !skipProfanity && chat.profanity && containsProfanity(content)) return 'profanity';
   };
 }

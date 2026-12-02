@@ -1,3 +1,4 @@
+import { assessLanguage, defaultCensorWords, describeCensorCase, recordCensorCase } from './censor.js';
 import { createContentFilter, normalizePhrase } from './filters.js';
 import { durationSeconds, formatJournal, messageLink, recordEvent, runModerationAction } from './policy.js';
 import { createMemberModerator, targetCommands } from './members.js';
@@ -37,7 +38,7 @@ const groupTypes = new Set(['group', 'supergroup']);
 const settingsPages = new Set([
   'home', 'words', 'wordList', 'linksMenu', 'notices', 'notice', 'rulesMenu', 'welcomeMenu',
   'flood', 'reportMenu', 'manual', 'warningMenu', 'restrictionMenu', 'rulesHub',
-  'chatSettings', 'profanityRule', 'linkRule',
+  'chatSettings', 'profanityRule', 'linkRule', 'censorRule',
 ]);
 const toggles = {
   forward: { lock: 'forwardchannel', page: 'linkRule', kind: 'forward', label: 'Пересылки из каналов' },
@@ -48,18 +49,19 @@ const toggles = {
   welcome: { field: 'welcomeEnabled', page: 'welcomeMenu', label: 'Приветствие' },
   // Existing messages in Telegram can still contain this callback.
   blockDelete: { field: 'blockDelete', page: 'words', label: 'Удаление запрещенных фраз' },
+  censor: { field: 'censorEnabled', page: 'censorRule', label: 'Контекстный фильтр' },
   reports: { field: 'reports', page: 'reportMenu', label: 'Жалобы участников' },
 };
 const panelActions = new Set([
   ...settingsPages, ...Object.keys(toggles),
   'simulate', 'wordMode', 'blockAdd', 'blockRemove', 'noticeEdit', 'noticeMute', 'noticeReset',
   'rulesClear', 'floodEdit', 'floodOff', 'manualInput', 'check', 'help', 'rules', 'welcomeText',
-  'allow', 'more', 'blocklist', 'journal', 'warnLimit', 'backup', 'export', 'import',
+  'allow', 'more', 'blocklist', 'journal', 'censorQueue', 'censorCase', 'censorClose', 'censorRemove', 'censorWords', 'warnLimit', 'backup', 'export', 'import',
 ]);
 
 const ruleCards = {
   forward: 'linkRule:forward', channel: 'linkRule:channel', invite: 'linkRule:invite',
-  blocked: 'words', phrase: 'words', profanity: 'profanityRule', flood: 'flood',
+  blocked: 'words', phrase: 'words', profanity: 'profanityRule', censor: 'censorRule', flood: 'flood',
 };
 
 export const groupCommands = commands.filter(({ command }) => publicCommands.has(command));
@@ -80,7 +82,7 @@ function messageMatchesChat(peer, chat) {
   return peer === String(chat.id) || peer === '@' + chat.username?.toLowerCase();
 }
 
-export function createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup, now = Date.now }) {
+export function createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup, censorDefault = true, now = Date.now }) {
   const flood = new Map();
   let lastSweep = 0;
   let groupCache;
@@ -183,14 +185,25 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     if (message.migrate_from_chat_id) return state.migrate(message.migrate_from_chat_id, chatId);
 
     const chat = state.get(chatId);
+    const privateOnly = privateGroup && (String(chatId) === privateGroup ||
+      `@${group.username?.toLowerCase()}` === privateGroup.toLowerCase());
+    const censorActive = Boolean(privateOnly && (chat.censorEnabled ?? censorDefault));
     const save = (patch) => state.save(chatId, { ...state.get(chatId), ...patch });
     const deleteMessage = (id) => api('deleteMessage', { chat_id: chatId, message_id: id });
 
     const button = (text, action) => ({ text, callback_data: 'panel:' + action });
     const manualReply = (text) => reply(text, { inline_keyboard: [[button('К ручной модерации', 'manual')]] });
-    const deleteById = (id) => runModerationAction(async () => {
+    const setCensorStatus = async (id, status) => {
+      const current = state.get(chatId).censorCases ?? [];
+      await save({ censorCases: current.map((entry) => entry.id === id ? { ...entry, status } : entry) });
+    };
+
+    const deleteById = (id, censorCaseId) => runModerationAction(async () => {
       const result = await deleteMessage(id);
-      if (result !== false) await recordEvent(state, chatId, now, `/del · сообщение ${id}`);
+      if (result !== false) {
+        if (censorCaseId) await setCensorStatus(censorCaseId, 'removed');
+        await recordEvent(state, chatId, now, `/del · сообщение ${id}`, censorCaseId ? 'censor' : undefined);
+      }
       return result;
     }, manualReply, 'Сообщение удалено.', 'Не удалось удалить сообщение. Проверь право Delete Messages, ссылку и возраст сообщения.');
     const toggle = (label, value, action) => button(`${value ? '🟢' : '⚪'} ${label}`, `${action}:${value ? 'off' : 'on'}`);
@@ -198,7 +211,8 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       chat_id: message.chat.id, ...(callback && { message_id: message.message_id }), text, reply_markup: { inline_keyboard },
     });
     const page = (action = 'home', settings = chat, status = '', value = selection) =>
-      showSettings(action, { chat: settings, group, menu: showMenu, button, toggle, status, selection: value });
+      showSettings(action, { chat: settings, group, menu: showMenu, button, toggle, status, selection: value,
+        censorActive: Boolean(privateOnly && (settings.censorEnabled ?? censorDefault)) });
     const showJournal = () => {
       const latest = chat.journal?.slice(-10).reverse().find((event) => Object.hasOwn(ruleCards, event.rule ?? ''));
       return showMenu(formatJournal(chat.journal), [
@@ -207,7 +221,7 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       ]);
     };
     const showPanel = async (settings = chat, status = '') => {
-      const needsDelete = settings.channelLinks || settings.inviteLinks || settings.floodLimit ||
+      const needsDelete = privateOnly && (settings.censorEnabled ?? censorDefault) || settings.channelLinks || settings.inviteLinks || settings.floodLimit ||
         settings.locks?.forward || settings.locks?.forwardchannel ||
         settings.blocklist?.length && settings.blockDelete && !settings.blockPaused;
       let rights = '';
@@ -252,7 +266,10 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       if (isDelete) {
         pendingDelete = undefined;
         if (panelAction === 'deleteCancel') return page('manual', chat, 'Удаление отменено.');
-        return deleteById(pending.messageId);
+        if (pending.censorCaseId && !chat.censorCases?.some(({ id, status }) => id === pending.censorCaseId && status === 'review')) {
+          return reply('Этот случай уже обработан или отсутствует в очереди.');
+        }
+        return deleteById(pending.messageId, pending.censorCaseId);
       }
       if (isBan) {
         pendingBan = undefined;
@@ -290,8 +307,42 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       if (settingsPages.has(panelAction)) return page(panelAction);
       switch (panelAction) {
         case 'more': return page('rulesHub');
+        case 'censorWords':
+          return showMenu('Стартовый словарь фильтра\n\n' + defaultCensorWords.join(', '), [[button('Назад', 'censorRule')], [button('Свой список', 'words')]]);
+        case 'censorQueue': {
+          const pending = (chat.censorCases ?? []).filter(({ status }) => status === 'review').reverse();
+          const lastPage = Math.max(0, Math.ceil(pending.length / 8) - 1);
+          const index = /^\d+$/.test(selection ?? '') ? Math.min(lastPage, Number(selection)) : 0;
+          const navigation = [
+            ...(index > 0 ? [button('Новее', 'censorQueue:' + (index - 1))] : []),
+            ...(index < lastPage ? [button('Старее', 'censorQueue:' + (index + 1))] : []),
+          ];
+          return showMenu('На проверке\n\n' + (pending.length ? `Открытых случаев: ${pending.length}. Время в UTC.` : 'Список пуст.'), [
+            ...pending.slice(index * 8, index * 8 + 8).map((entry) => [button(entry.at.slice(11, 16) + ' · ' + entry.author.slice(0, 40), 'censorCase:' + entry.id)]),
+            ...(navigation.length ? [navigation] : []),
+            [button('К фильтру', 'censorRule')],
+          ]);
+        }
+        case 'censorCase':
+        case 'censorClose':
+        case 'censorRemove': {
+          const entry = chat.censorCases?.find(({ id }) => id === selection);
+          if (!entry || entry.status !== 'review') return reply('Этот случай уже обработан или отсутствует в очереди.');
+          if (panelAction === 'censorClose') {
+            await setCensorStatus(entry.id, 'closed');
+            return reply('Случай закрыт. В группе ничего не изменилось.');
+          }
+          if (panelAction === 'censorRemove') {
+            pendingDelete = { token: String(update.update_id), userId: message.from.id, chatId, messageId: entry.messageId,
+              censorCaseId: entry.id, expires: now() + 120_000 };
+            return reply('Удалить сообщение из группы? Оно может быть уже изменено автором. Сначала проверь его по ссылке.', {
+              inline_keyboard: [[button('Подтвердить удаление', 'delete:' + pendingDelete.token), button('Отмена', 'deleteCancel:' + pendingDelete.token)]],
+            });
+          }
+          return sendCensorCase(message.chat.id, entry, 'На проверке · сообщение осталось в группе');
+        }
         case 'simulate': {
-          const origin = ['channel', 'invite', 'forward'].includes(selection) ? 'linkRule' : ['words', 'profanityRule', 'rulesHub'].includes(selection) ? selection : 'rulesHub';
+          const origin = ['channel', 'invite', 'forward'].includes(selection) ? 'linkRule' : ['words', 'profanityRule', 'rulesHub', 'censorRule'].includes(selection) ? selection : 'rulesHub';
           const value = origin === 'linkRule' ? selection : undefined;
           return askText('simulate', 'Проверка правил\n\nПришли одно сообщение, фото с подписью или перешли пост. Я проверю действующие правила как для обычного участника. Проверка пройдет только здесь, в личке.', origin, value);
         }
@@ -387,10 +438,14 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
 
     async function applyFilter(key, author, deleted) {
       if (deleted && await deleteMessage(message.message_id) === false) return;
-      const reason = noticeText(chat, key);
       const event = (deleted ? 'Автомодерация · удаление' : 'Автомодерация · напоминание') +
         (author ? ` · участник ${author.id}` : '') + ' · ' + noticeDefinitions[key].title;
       if (deleted) await recordEvent(state, chatId, now, event, key);
+      if (await sendGroupNotice(key, author) && !deleted) await recordEvent(state, chatId, now, event, key);
+    }
+
+    async function sendGroupNotice(key, author) {
+      const reason = noticeText(chat, key);
       if (!reason) return;
       const cooldownKey = `${chatId}:${message.message_thread_id ?? 0}:${author?.id ?? message.sender_chat?.id ?? 0}:${key}`;
       if (lastNotice.get(cooldownKey) > now()) return;
@@ -403,15 +458,72 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       });
       if (lastNotice.size >= 512) lastNotice.clear();
       lastNotice.set(cooldownKey, now() + 60_000);
-      if (!deleted) await recordEvent(state, chatId, now, event, key);
       if (notice?.message_id) setTimeout(() => deleteMessage(notice.message_id).catch(() => {}), 60_000).unref();
+      return true;
+    }
+
+    async function sendCensorCase(ownerId, entry, heading, nextAction = true) {
+      const link = messageLink(group, entry.messageId);
+      const buttons = [
+        ...(link ? [[{ text: 'Открыть сообщение', url: link }]] : []),
+        ...(nextAction ? [[button('Удалить после проверки', 'censorRemove:' + entry.id), button('Оставить', 'censorClose:' + entry.id)]] : []),
+      ];
+      const header = describeCensorCase(entry, heading) + '\n\nТекст сообщения:\n';
+      const parts = [header];
+      for (const character of entry.text) {
+        if (parts.at(-1).length + character.length > 4096) parts.push('');
+        parts[parts.length - 1] += character;
+      }
+      for (const [index, text] of parts.entries()) {
+        const result = await api('sendMessage', { chat_id: ownerId, text,
+          link_preview_options: { is_disabled: true },
+          ...(index === parts.length - 1 && buttons.length && { reply_markup: { inline_keyboard: buttons } }),
+        });
+        if (result === false) return false;
+      }
+      return true;
+    }
+
+    async function processCensor(assessment, author) {
+      const entry = recordCensorCase(message, assessment, update.update_id, now);
+      const cases = chat.censorCases ?? [];
+      if (cases.some((previous) => previous.id === entry.id || previous.messageId === entry.messageId && previous.text === entry.text)) return;
+      await save({ censorCases: [...cases.slice(-39), entry] });
+      let ownerId;
+      try {
+        ownerId = Number(privateOwnerId) || (await api('getChatAdministrators', { chat_id: chatId }))
+          .find(({ status }) => status === 'creator')?.user.id;
+        if (!ownerId) return;
+        const delivered = await sendCensorCase(ownerId, entry, assessment.review
+          ? 'На проверке · сообщение оставлено в группе'
+          : 'Явное нарушение · бот попробует удалить сообщение', assessment.review);
+        if (delivered === false || assessment.review) return;
+      } catch (error) {
+        console.warn('Цензор: не удалось доставить уведомление владельцу (' + (error.code ?? 'API') + ')');
+        return;
+      }
+      try {
+        if (await deleteMessage(entry.messageId) === false) throw new Error('Telegram отклонил удаление');
+      } catch {
+        return api('sendMessage', { chat_id: ownerId, text: 'Telegram не подтвердил удаление. Случай оставлен на проверке.',
+          reply_markup: { inline_keyboard: [[button('Открыть случай', 'censorCase:' + entry.id)]] } }).catch(() => {});
+      }
+      await setCensorStatus(entry.id, 'removed');
+      await recordEvent(state, chatId, now, 'Автомодерация · удаление · ' + assessment.reason, 'censor');
+      await sendGroupNotice('censor', author);
     }
 
     const author = message.from && !message.from.is_bot && !message.sender_chat ? message.from : undefined;
     if (!direct) {
       const isReport = command === 'report' && chat.reports && privateOwnerId && message.reply_to_message;
-      const reason = await evaluateContent(message, group, chat, { edited: Boolean(update.edited_message), report: isReport });
-      if (reason && !(await senderIsAdmin())) return applyFilter(reason, author, Boolean(noticeDefinitions[reason].deleted));
+      const reason = await evaluateContent(message, group, chat, { edited: Boolean(update.edited_message), report: isReport, skipProfanity: censorActive });
+      const languageRule = !reason || reason === 'blocked' || reason === 'phrase';
+      if (censorActive && languageRule && !isReport && !message.from?.is_bot) {
+        const assessment = assessLanguage(message, reason);
+        if (assessment && !(await senderIsAdmin())) return processCensor(assessment, author);
+      } else if (reason && !(await senderIsAdmin())) {
+        return applyFilter(reason, author, Boolean(noticeDefinitions[reason].deleted));
+      }
     }
     if (update.edited_message) return;
 
@@ -426,8 +538,6 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       return applyFilter('flood', author, true);
     }
 
-    const privateOnly = privateGroup && (String(chatId) === privateGroup ||
-      `@${group.username?.toLowerCase()}` === privateGroup.toLowerCase());
     if (!direct && !knownCommand) return;
     if (!direct && !publicCommands.has(command) && (privateOnly || !(await senderIsAdmin()))) return;
     if (targetCommands.has(command)) {
@@ -439,10 +549,14 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       case 'simulate': {
         if (!direct || prompt?.command !== 'simulate' || addressed) return;
         const diagnostic = {};
-        const reason = await evaluateContent(message, group, chat, { diagnostic });
+        let reason = await evaluateContent(message, group, chat, { diagnostic, skipProfanity: censorActive });
+        const assessment = censorActive && (!reason || reason === 'blocked' || reason === 'phrase') ? assessLanguage(message, reason) : undefined;
+        if (assessment) reason = 'censor';
         const definition = noticeDefinitions[reason];
         const answer = definition && noticeText(chat, reason);
-        const decision = definition
+        const decision = assessment?.review
+          ? 'Бот оставил бы сообщение и отправил тебе на проверку.\nПричина · ' + assessment.reason + '\nОтвет в группе · без уведомления'
+          : definition
           ? (definition.deleted ? 'Бот удалил бы сообщение.' : 'Бот оставил бы сообщение и обработал совпадение.') + '\nПравило · ' + definition.title +
             (answer ? '\n\nОтвет в группе:\nИмя, ' + answer : '\n\nОтвет в группе · без уведомления')
           : diagnostic.unverified

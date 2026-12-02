@@ -20,6 +20,7 @@ export function exportSettings(chat) {
     rules: chat.rules ?? '', welcome: chat.welcome ?? '',
     allowedChannels: chat.allowedChannels ?? [], blocklist: chat.blocklist ?? [],
     blockPaused: Boolean(chat.blockPaused),
+    ...(chat.censorEnabled !== undefined && { censorEnabled: chat.censorEnabled }),
     notices: Object.fromEntries(noticeKeys.filter((key) => chat.notices?.[key] !== undefined).map((key) => [key, chat.notices[key]])),
     floodLimit: chat.floodLimit ?? 0, warnLimit: chat.warnLimit ?? 0, warnMuteSeconds: chat.warnMuteSeconds ?? 0,
   } }, null, 2);
@@ -33,6 +34,7 @@ export function parseSettings(text) {
       !enabledFlags.every((key) => typeof s[key] === 'boolean') || !boundedString(s.rules, 3900) || !boundedString(s.welcome, 3900) ||
       !list(s.allowedChannels, (name) => typeof name === 'string' && /^[a-z][a-z\d_]{3,31}$/.test(name)) ||
       !list(s.blocklist, (entry) => boundedString(entry, 80) && entry && normalizePhrase(entry) === entry) ||
+      (s.censorEnabled !== undefined && typeof s.censorEnabled !== 'boolean') ||
       (s.blockPaused !== undefined && typeof s.blockPaused !== 'boolean') || !validNotices(s.notices) ||
       !(s.floodLimit === 0 || integer(s.floodLimit, 3, 50)) || !integer(s.warnLimit, 0, 20) ||
       !(s.warnMuteSeconds === 0 || integer(s.warnMuteSeconds, 60, 365 * 86400)) ||

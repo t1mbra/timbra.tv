@@ -12,7 +12,7 @@ const bot = { id: 99, username: 'rogatik_bot' };
 const channelForward = { forward_origin: { type: 'channel' } };
 const command = (text) => ({ text, entities: [{ offset: 0, type: 'bot_command' }] });
 
-async function setup(t, privateGroup, privateOwnerId) {
+async function setup(t, privateGroup, privateOwnerId, censorDefault = false) {
   const directory = await mkdtemp(join(tmpdir(), 'rogatik-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'moderation.json');
@@ -20,7 +20,7 @@ async function setup(t, privateGroup, privateOwnerId) {
   let failure;
   const api = async (method, args) => {
     calls.push(args instanceof FormData ? { method, form: args } : { method, ...args });
-    if (method === failure) throw Object.assign(new Error('Telegram API 403'), { code: 403 });
+    if (method === failure || typeof failure === 'function' && failure(method, args)) throw Object.assign(new Error('Telegram API 403'), { code: 403 });
     if (method === 'getChatMember') {
       if (args.user_id === bot.id) return { status: 'administrator', can_delete_messages: true, can_restrict_members: false };
       return { status: args.user_id === 1 ? 'administrator' : 'member' };
@@ -37,7 +37,7 @@ async function setup(t, privateGroup, privateOwnerId) {
   const at = Date.now();
   let handle;
   const restart = async () => {
-    handle = createModerator({ api, bot, privateGroup, privateOwnerId, state: await openState(file), now: () => at });
+    handle = createModerator({ api, bot, privateGroup, privateOwnerId, censorDefault, state: await openState(file), now: () => at });
   };
   await restart();
   let nextId = 0;
@@ -501,4 +501,61 @@ test('private example follows the active rules and shared exceptions without mod
   await send({ text: 'Тестовый спам' });
   await callback('journal');
   assert.equal(clicked(calls, 'Открыть последнее сработавшее правило'), 'words');
+});
+
+test('context filter sends evidence before deletion, quietly queues ambiguity and supports restart', async (t) => {
+  const { send, callback, restart, calls, readState } = await setup(t, '@example_group', '1', true);
+  await send({ text: 'Какого хрена это происходит?', from: { id: 2, first_name: 'Тест' } });
+  assert.match(calls.at(-1).text, /Грубое выражение, нужен контекст/);
+  assert.ok(calls.every(({ method }) => method !== 'deleteMessage'));
+  await send({ text: 'Цена хлеба от одного рубля.' });
+  assert.equal(calls.length, 0);
+  await send({ text: 'Да пошел ты нахуй.', from: { id: 2, first_name: 'Тест', username: 'test_user' } });
+  const actions = calls.filter(({ method }) => ['sendMessage', 'deleteMessage'].includes(method));
+  assert.deepEqual(actions.map(({ method, chat_id }) => [method, chat_id]), [['sendMessage', 1], ['deleteMessage', group.id], ['sendMessage', group.id]]);
+  assert.match(actions[0].text, /Тест \(@test_user\).*Когда: .*UTC.*Да пошел ты нахуй/s);
+  await send({ caption: 'Он написал: «пошел нахуй».' });
+  assert.ok(calls.every(({ method, chat_id }) => method !== 'deleteMessage' && !(method === 'sendMessage' && chat_id === group.id)));
+  assert.match(calls.at(-1).text, /На проверке.*цитате/s);
+  const close = clicked(calls, 'Оставить');
+  await restart();
+  await callback(close, 3);
+  assert.match(calls.at(-1).text, /только с аккаунта владельца/);
+  await callback(close);
+  assert.equal((await readState()).censorCases.at(-1).status, 'closed');
+  await send({ text: 'Ты полная идиотка.' });
+  assert.match(calls.at(-1).text, /Возможное оскорбление/);
+  const remove = clicked(calls, 'Удалить после проверки');
+  await callback(remove);
+  assert.ok(!calls.some(({ method }) => method === 'deleteMessage'));
+  await callback(clicked(calls, 'Подтвердить удаление'));
+  assert.ok(calls.some(({ method }) => method === 'deleteMessage'));
+  assert.equal((await readState()).censorCases.at(-1).status, 'removed');
+});
+
+test('context filter leaves a review item when delivery or deletion fails', async (t) => {
+  const { send, calls, readState, reject } = await setup(t, '@example_group', '1', true);
+  reject((method, args) => method === 'sendMessage' && args.chat_id === 1);
+  await send({ text: 'Пиздец.' });
+  assert.ok(!calls.some(({ method }) => method === 'deleteMessage'));
+  assert.equal((await readState()).censorCases.at(-1).status, 'review');
+  reject('deleteMessage');
+  await send({ text: 'Пиздец какой.' });
+  assert.match(calls.at(-1).text, /не подтвердил удаление/);
+  assert.ok(!calls.some(({ method, chat_id }) => method === 'sendMessage' && chat_id === group.id));
+  assert.equal((await readState()).censorCases.at(-1).status, 'review');
+});
+
+test('context filter preview and pause have no effects in the group', async (t) => {
+  const { send, callback, calls, readState } = await setup(t, '@example_group', '1', true);
+  await callback('simulate:censorRule');
+  await send({ chat: { id: 1, type: 'private' }, text: 'Не надо писать «блять».' }, 1);
+  assert.match(calls.at(-1).text, /оставил бы сообщение и отправил тебе на проверку/);
+  assert.equal((await readState()).censorCases, undefined);
+  await send({ text: 'Да пошел ты нахуй.' }, 1);
+  assert.ok(!calls.some(({ method }) => method === 'deleteMessage' || method === 'sendMessage'));
+  await callback('censor:off');
+  assert.equal((await readState()).censorEnabled, false);
+  await send({ text: 'Пиздец.' });
+  assert.deepEqual(calls, []);
 });

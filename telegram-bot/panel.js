@@ -11,7 +11,7 @@ export function wordModePatch(mode) {
   return { blockPaused: mode === 'off', ...(mode !== 'off' && { blockDelete: mode === 'delete' }) };
 }
 
-export function showSettings(page, { chat, group, menu, button, toggle, status, selection }) {
+export function showSettings(page, { chat, group, menu, button, toggle, status, selection, censorActive }) {
   const back = (action = 'home', title = 'К панели') => [button(title, action)];
   const form = (text, rows) => menu(text + (status ? '\n\n' + status : ''), rows);
   const title = group.title.trim();
@@ -22,7 +22,7 @@ export function showSettings(page, { chat, group, menu, button, toggle, status, 
         chat.locks?.forward ? 'удаляются все пересылки' : chat.locks?.forwardchannel ? 'удаляются пересылки из каналов' : '',
         chat.channelLinks ? 'удаляются ссылки на сторонние каналы' : '',
         chat.inviteLinks ? 'удаляются приглашения' : '',
-        chat.profanity ? 'бот напоминает за мат' : '',
+        censorActive ? 'включен контекстный фильтр' : chat.profanity ? 'бот напоминает за мат' : '',
         wordCount ? 'слова и фразы · ' + wordStatus(chat).toLowerCase() : 'список запрещенных слов пуст',
         chat.floodLimit ? 'антифлуд · ' + chat.floodLimit + ' сообщ. / 10 с' : '',
       ].filter(Boolean);
@@ -35,10 +35,19 @@ export function showSettings(page, { chat, group, menu, button, toggle, status, 
     case 'rulesHub':
       return form('Правила модерации\n\nВ каждом правиле можно посмотреть, что делает бот, и изменить ответ в группе.', [
         [button('Слова и фразы · ' + wordStatus(chat).toLowerCase(), 'words')],
-        [button('Мат · ' + enabled(chat.profanity), 'profanityRule')],
+        [button('Контекстный фильтр', 'censorRule')],
+        ...(!censorActive ? [[button('Мат · ' + enabled(chat.profanity), 'profanityRule')]] : []),
         [button('Пересылки и ссылки', 'linksMenu'), button('Причины удаления', 'notices')],
         [button('Антифлуд · ' + (chat.floodLimit ? `${chat.floodLimit}/10 с` : 'выкл.'), 'flood')],
         [button('Проверить на примере', 'simulate:rulesHub')], back(),
+      ]);
+    case 'censorRule':
+      return form(`Контекстный фильтр · ${enabled(censorActive)}\n\nЯвная ругань из словаря → удаление и ответ в группе. Цитаты, замаскированная ругань и возможные оскорбления → сообщение остается, тебе приходит карточка с автором, временем и текстом.\n\nПроверка по признакам в тексте. Контекст всего разговора не анализируется.`, [
+        [toggle('Контекстный фильтр', censorActive, 'censor')],
+        [button('Стартовый словарь', 'censorWords'), button('На проверке', 'censorQueue')],
+        [button('Изменить ответ в группе', 'notice:censor')],
+        [button('Проверить на примере', 'simulate:censorRule')],
+        back('rulesHub', 'К правилам модерации'),
       ]);
     case 'chatSettings':
       return form('Настройки чата', [
@@ -119,6 +128,7 @@ export function showSettings(page, { chat, group, menu, button, toggle, status, 
         [button('Изменить текст', 'noticeEdit:' + selection)],
         ...(current !== false ? [[button('Не отправлять уведомление', 'noticeMute:' + selection)]] : []),
         ...(current !== def.text ? [[button('Использовать стандартный текст', 'noticeReset:' + selection)]] : []),
+        ...(selection === 'censor' ? [back('censorRule', 'К фильтру')] : []),
         ...(selection === 'blocked' ? [back('words', 'К словам и фразам')] : []),
         ...(['forward', 'channel', 'invite'].includes(selection) ? [back('linkRule:' + selection, 'К правилу')] : []),
         back(parent, parent === 'words' ? 'К словам и фразам' : parent === 'profanityRule' ? 'К настройке мата' : 'К причинам удаления'),
@@ -148,7 +158,8 @@ export function showSettings(page, { chat, group, menu, button, toggle, status, 
       return form('Участники и жалобы\n\nЗдесь можно удалить сообщение по ссылке, выдать предупреждение, мут или бан, посмотреть и снять санкции. Действия выполняются из лички.', [
         [button('Удалить сообщение по ссылке', 'manualInput:del')],
         [button('Предупреждения', 'warningMenu'), button('Мут и бан', 'restrictionMenu')],
-        [button('Жалобы · ' + enabled(chat.reports), 'reportMenu'), button('Справка', 'help')], back(),
+        [button('Жалобы · ' + enabled(chat.reports), 'reportMenu'), button('На проверке', 'censorQueue')],
+        [button('Справка', 'help')], back(),
       ]);
     case 'warningMenu':
       return form('Предупреждения\n\n' + (chat.warnLimit ? `Лимит: ${chat.warnLimit}. ${chat.warnMuteSeconds ? `По достижении лимита бот ограничит отправку сообщений на ${chat.warnMuteSeconds / 60} мин.` : 'Бот сообщит о достижении лимита.'}` : 'Лимит выключен. Предупреждения считаются без автоматических санкций.'), [
