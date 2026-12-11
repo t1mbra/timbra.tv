@@ -47,7 +47,8 @@ export function recordCensorCase(message, assessment, updateId, now) {
     id: String(updateId), messageId: message.message_id,
     author: name + (from?.username ? ' (@' + from.username + ')' : '') + (from?.id ? ' · ID ' + from.id : ''),
     at: Number.isFinite(date.getTime()) ? date.toISOString() : new Date(now()).toISOString(),
-    text: message.text ?? message.caption, reason: assessment.reason,
+    userId: message.from?.is_bot || message.sender_chat ? undefined : message.from?.id,
+    text: message.text ?? message.caption ?? '[Медиа без подписи]', reason: assessment.reason,
     status: 'review',
   };
 }

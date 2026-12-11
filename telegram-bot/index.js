@@ -1,3 +1,4 @@
+import { createIntelligence } from './intelligence.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { commands, createModerator, groupCommands } from './moderation.js';
@@ -33,6 +34,26 @@ async function api(method, params = {}, signal) {
     });
   }
   return result.result;
+}
+
+async function downloadMedia(media) {
+  const limit = 10 * 1024 * 1024;
+  if (media.file_size > limit) throw new Error('media too large');
+  const file = await api('getFile', { file_id: media.file_id });
+  if (!/^[a-z_]+\/[\w.-]+$/.test(file.file_path ?? '')) throw new Error('invalid media path');
+  try {
+    const response = await fetch('https://api.telegram.org/file/bot' + token + '/' + file.file_path,
+      { signal: AbortSignal.timeout(12000), redirect: 'error' });
+    if (!response.ok || !response.body) throw new Error();
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > limit) throw new Error();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  } catch { throw new Error('media download failed'); }
 }
 
 async function readBackup(document) {
@@ -90,7 +111,7 @@ async function main() {
       }
     }
   }
-  const handle = createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup });
+  const handle = createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup, intelligence: createIntelligence({ download: downloadMedia }) });
   const shutdown = new AbortController();
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => shutdown.abort());

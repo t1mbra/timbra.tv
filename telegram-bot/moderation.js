@@ -1,3 +1,5 @@
+import { mediaOf } from './intelligence.js';
+import { confirmViolation } from './escalation.js';
 import { assessLanguage, defaultCensorWords, describeCensorCase, recordCensorCase } from './censor.js';
 import { createContentFilter, normalizePhrase } from './filters.js';
 import { durationSeconds, formatJournal, messageLink, recordEvent, runModerationAction } from './policy.js';
@@ -82,7 +84,7 @@ function messageMatchesChat(peer, chat) {
   return peer === String(chat.id) || peer === '@' + chat.username?.toLowerCase();
 }
 
-export function createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup, censorDefault = true, now = Date.now }) {
+export function createModerator({ api, state, bot, privateGroup, privateOwnerId, readBackup, intelligence, censorDefault = true, now = Date.now }) {
   const flood = new Map();
   let lastSweep = 0;
   let groupCache;
@@ -201,7 +203,17 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
     const deleteById = (id, censorCaseId) => runModerationAction(async () => {
       const result = await deleteMessage(id);
       if (result !== false) {
-        if (censorCaseId) await setCensorStatus(censorCaseId, 'removed');
+        if (censorCaseId) {
+          const entry = state.get(chatId).censorCases?.find(x => x.id === censorCaseId);
+          await setCensorStatus(censorCaseId, 'removed');
+          if (entry) {
+            if (entry.mediaKey) await save({ censorBlockedMedia: [...new Set([...(state.get(chatId).censorBlockedMedia ?? []), entry.mediaKey])].slice(-500) });
+            if (intelligence) {
+              const outcome = await confirmViolation({ state, api, chatId, entry, now });
+              if (outcome) await reply(outcome);
+            }
+          }
+        }
         await recordEvent(state, chatId, now, `/del · сообщение ${id}`, censorCaseId ? 'censor' : undefined);
       }
       return result;
@@ -486,6 +498,8 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
 
     async function processCensor(assessment, author) {
       const entry = recordCensorCase(message, assessment, update.update_id, now);
+      const media = mediaOf(message);
+      if (media && assessment.media) entry.mediaKey = media.key;
       const cases = chat.censorCases ?? [];
       if (cases.some((previous) => previous.id === entry.id || previous.messageId === entry.messageId && previous.text === entry.text)) return;
       await save({ censorCases: [...cases.slice(-39), entry] });
@@ -497,7 +511,12 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         const delivered = await sendCensorCase(ownerId, entry, assessment.review
           ? 'На проверке · сообщение оставлено в группе'
           : 'Явное нарушение · бот попробует удалить сообщение', assessment.review);
-        if (delivered === false || assessment.review) return;
+        if (delivered === false) return;
+        if (media) {
+          try { await api('copyMessage', { chat_id: ownerId, from_chat_id: chatId, message_id: message.message_id }); }
+          catch { return; }
+        }
+        if (assessment.review) return;
       } catch (error) {
         console.warn('Цензор: не удалось доставить уведомление владельцу (' + (error.code ?? 'API') + ')');
         return;
@@ -510,6 +529,10 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       }
       await setCensorStatus(entry.id, 'removed');
       await recordEvent(state, chatId, now, 'Автомодерация · удаление · ' + assessment.reason, 'censor');
+      if (intelligence) {
+        const outcome = await confirmViolation({ state, api, chatId, entry, now });
+        if (outcome) await api('sendMessage', { chat_id: ownerId, text: outcome }).catch(() => {});
+      }
       await sendGroupNotice('censor', author);
     }
 
@@ -519,8 +542,14 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
       const reason = await evaluateContent(message, group, chat, { edited: Boolean(update.edited_message), report: isReport, skipProfanity: censorActive });
       const languageRule = !reason || reason === 'blocked' || reason === 'phrase';
       if (censorActive && languageRule && !isReport && !message.from?.is_bot) {
-        const assessment = assessLanguage(message, reason);
-        if (assessment && !(await senderIsAdmin())) return processCensor(assessment, author);
+        const media = mediaOf(message);
+        let assessment = assessLanguage(message, reason);
+        if (media?.key && chat.censorBlockedMedia?.includes(media.key)) assessment = { review: false, media: true, reason: 'Медиа ранее запрещено модератором' };
+        if (assessment && !(await senderIsAdmin())) intelligence?.remember?.(message, chatId);
+        if (!assessment && intelligence && (media || message.text || message.caption) && !(await senderIsAdmin())) assessment = await intelligence(message, chatId);
+        if (assessment && !(await senderIsAdmin())) {
+          return processCensor(assessment, author);
+        }
       } else if (reason && !(await senderIsAdmin())) {
         return applyFilter(reason, author, Boolean(noticeDefinitions[reason].deleted));
       }
@@ -550,7 +579,13 @@ export function createModerator({ api, state, bot, privateGroup, privateOwnerId,
         if (!direct || prompt?.command !== 'simulate' || addressed) return;
         const diagnostic = {};
         let reason = await evaluateContent(message, group, chat, { diagnostic, skipProfanity: censorActive });
-        const assessment = censorActive && (!reason || reason === 'blocked' || reason === 'phrase') ? assessLanguage(message, reason) : undefined;
+        let assessment = censorActive && (!reason || reason === 'blocked' || reason === 'phrase') ? assessLanguage(message, reason) : undefined;
+        if (censorActive && (!reason || reason === 'blocked' || reason === 'phrase') && !assessment && intelligence) {
+          const media = mediaOf(message);
+          assessment = media?.key && chat.censorBlockedMedia?.includes(media.key)
+            ? { review: false, media: true, reason: 'Медиа ранее запрещено модератором' }
+            : await intelligence(message, chatId, { preview: true });
+        }
         if (assessment) reason = 'censor';
         const definition = noticeDefinitions[reason];
         const answer = definition && noticeText(chat, reason);

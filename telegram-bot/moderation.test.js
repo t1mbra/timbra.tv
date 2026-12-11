@@ -12,7 +12,7 @@ const bot = { id: 99, username: 'rogatik_bot' };
 const channelForward = { forward_origin: { type: 'channel' } };
 const command = (text) => ({ text, entities: [{ offset: 0, type: 'bot_command' }] });
 
-async function setup(t, privateGroup, privateOwnerId, censorDefault = false) {
+async function setup(t, privateGroup, privateOwnerId, censorDefault = false, intelligence) {
   const directory = await mkdtemp(join(tmpdir(), 'rogatik-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'moderation.json');
@@ -37,7 +37,7 @@ async function setup(t, privateGroup, privateOwnerId, censorDefault = false) {
   const at = Date.now();
   let handle;
   const restart = async () => {
-    handle = createModerator({ api, bot, privateGroup, privateOwnerId, censorDefault, state: await openState(file), now: () => at });
+    handle = createModerator({ api, bot, privateGroup, privateOwnerId, censorDefault, intelligence, state: await openState(file), now: () => at });
   };
   await restart();
   let nextId = 0;
@@ -558,4 +558,33 @@ test('context filter preview and pause have no effects in the group', async (t) 
   assert.equal((await readState()).censorEnabled, false);
   await send({ text: 'Пиздец.' });
   assert.deepEqual(calls, []);
+});
+
+
+test('confirmed violations escalate to 24 hours while AI flags require review', async (t) => {
+  const intelligence = async (message) => message.animation || message.text === 'Спорная фраза'
+    ? { review: true, media: Boolean(message.animation), reason: 'Требуется проверка' } : undefined;
+  const { send, callback, calls, readState, restart } = await setup(t, '@example_group', '1', true, intelligence);
+  await send({ text: 'Пиздец.' });
+  assert.equal((await readState()).censorViolations[2].count, 1);
+  await send({ text: 'Пиздец опять.' });
+  const second = calls.find(c => c.method === 'restrictChatMember');
+  assert.ok(second);
+  await restart();
+  await send({ text: 'Пошел нахуй.' });
+  const third = calls.find(c => c.method === 'restrictChatMember');
+  assert.equal(third.until_date - second.until_date, 86400 - 600);
+  await send({ text: 'Спорная фраза' });
+  assert.equal((await readState()).censorViolations[2].count, 3);
+  assert.ok(!calls.some(c => c.method === 'deleteMessage' || c.method === 'restrictChatMember'));
+  const media = { file_id: 'test', file_unique_id: 'gif1' };
+  await send({ animation: media });
+  assert.ok(calls.some(c => c.method === 'copyMessage'));
+  const entry = (await readState()).censorCases.at(-1);
+  await callback('censorRemove:' + entry.id);
+  await callback(clicked(calls, 'Подтвердить удаление'));
+  assert.equal((await readState()).censorViolations[2].count, 4);
+  assert.deepEqual((await readState()).censorBlockedMedia, ['gif1']);
+  await send({ animation: media });
+  assert.ok(calls.some(c => c.method === 'deleteMessage'));
 });
