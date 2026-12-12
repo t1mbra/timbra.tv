@@ -13,12 +13,17 @@ export function SiteFooter() {
             суеты.
           </p>
         </div>
-        <p className="text-sm text-foreground-subtle">
+        <div className="flex flex-col gap-2 sm:items-end">
+          <Link href="/rules" className="focus-ring inline-flex min-h-11 items-center rounded text-sm text-accent underline-offset-4 hover:underline">
+            Правила сообщества
+          </Link>
+          <p className="text-sm text-foreground-subtle">
           © {year}{" "}
           <Link href="/" className="focus-ring rounded underline-offset-4 hover:underline">
             {site.name}
           </Link>
         </p>
+        </div>
       </div>
     </footer>
   );
